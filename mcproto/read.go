@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -173,9 +174,7 @@ func ReadLegacyServerListPing(reader *bufio.Reader, addr net.Addr) (*Packet, err
 }
 
 func ReadUTF16BEString(reader io.Reader, symbolLen uint16) (string, error) {
-	bsUtf16be := make([]byte, symbolLen*2)
-
-	_, err := io.ReadFull(reader, bsUtf16be)
+	bsUtf16be, err := readFullGrowing(reader, int(symbolLen*2))
 	if err != nil {
 		return "", err
 	}
@@ -215,20 +214,23 @@ func ReadFrame(reader io.Reader, addr net.Addr) (*Frame, error) {
 		WithField("length", frame.Length).
 		Trace("Read frame length")
 
-	frame.Payload = make([]byte, frame.Length)
-	total := 0
-	for total < frame.Length {
-		readIntoThis := frame.Payload[total:]
-		n, err := reader.Read(readIntoThis)
+	// The buffer grows with the bytes that arrive, never to the declared length up front: a peer that declares
+	// MaxFrameLength and trickles bytes until the read deadline must not pin 2 MiB per connection.
+	frame.Payload = make([]byte, 0, min(frame.Length, 4096))
+	for len(frame.Payload) < frame.Length {
+		if len(frame.Payload) == cap(frame.Payload) {
+			frame.Payload = slices.Grow(frame.Payload, len(frame.Payload))
+		}
+		n, err := reader.Read(frame.Payload[len(frame.Payload):min(cap(frame.Payload), frame.Length)])
 		if err != nil {
 			if err != io.EOF {
 				return nil, err
 			}
 		}
-		total += n
+		frame.Payload = frame.Payload[:len(frame.Payload)+n]
 		logrus.
 			WithField("client", addr).
-			WithField("total", total).
+			WithField("total", len(frame.Payload)).
 			WithField("length", frame.Length).
 			Trace("Reading frame content")
 
@@ -331,12 +333,21 @@ func ReadByteArray(reader io.Reader, length int) ([]byte, error) {
 		return nil, errors.New("length cannot be negative")
 	}
 
-	data := make([]byte, length)
-	_, err := io.ReadFull(reader, data)
+	return readFullGrowing(reader, length)
+}
+
+// readFullGrowing is io.ReadFull (same errors) into a buffer that grows with the bytes that arrive, so a
+// declared length the peer never sends costs no memory.
+func readFullGrowing(reader io.Reader, length int) ([]byte, error) {
+	var buf bytes.Buffer
+	n, err := io.CopyN(&buf, reader, int64(length))
+	if err == io.EOF && n > 0 {
+		err = io.ErrUnexpectedEOF
+	}
 	if err != nil {
 		return nil, err
 	}
-	return data, nil
+	return buf.Bytes(), nil
 }
 
 func ReadUnsignedShort(reader io.Reader) (uint16, error) {
