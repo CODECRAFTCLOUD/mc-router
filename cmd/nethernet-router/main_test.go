@@ -314,3 +314,9 @@ func TestConfigRejectsBotKAndFloorOutOfRange(t *testing.T) {
 		assert.NoError(t, err, args)
 	}
 }
+
+// A NaN k fails every comparison, so the bounds are written to refuse it.
+func TestConfigRefusesNaNBotK(t *testing.T) {
+	_, err := parseConfig([]string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t", "--bot-k", "NaN"})
+	assert.Error(t, err)
+}

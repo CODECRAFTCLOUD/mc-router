@@ -311,10 +311,10 @@ func validateBotConfig(config *Config) error {
 		return fmt.Errorf("--bot-store-addr needs --node-name (NODE_NAME)")
 	}
 	// the same ranges the API enforces on the settings key
-	if config.BotK < 2 || config.BotK > 20 {
+	if !(config.BotK >= 2 && config.BotK <= 20) { // written so NaN fails too
 		return fmt.Errorf("--bot-k must be between 2 and 20, got %v", config.BotK)
 	}
-	if config.BotFloor < 1 || config.BotFloor > 100 {
+	if !(config.BotFloor >= 1 && config.BotFloor <= 100) {
 		return fmt.Errorf("--bot-floor must be between 1 and 100, got %d", config.BotFloor)
 	}
 	return nil

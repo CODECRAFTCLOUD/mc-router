@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -603,4 +604,10 @@ func TestValidateBotConfigBounds(t *testing.T) {
 			assert.Error(t, err, "k %v floor %d", c.k, c.floor)
 		}
 	}
+}
+
+// A NaN k fails every comparison, so the bounds are written to refuse it.
+func TestValidateBotConfigRefusesNaN(t *testing.T) {
+	err := validateBotConfig(&Config{BotStoreAddr: "a:1", NodeName: "n", BotK: math.NaN(), BotFloor: 5})
+	assert.Error(t, err)
 }

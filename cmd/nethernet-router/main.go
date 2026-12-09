@@ -130,7 +130,7 @@ func (c *Config) validate() error {
 	if c.BotStoreAddr != "" && c.NodeName == "" {
 		return errors.New("--node-name is required with --bot-store-addr: each replica saves its detector state under its node name")
 	}
-	if c.BotK < 2 || c.BotK > 20 || c.BotFloor < 1 || c.BotFloor > 100 {
+	if !(c.BotK >= 2 && c.BotK <= 20) || !(c.BotFloor >= 1 && c.BotFloor <= 100) { // written so NaN fails too
 		return fmt.Errorf("--bot-k must be 2-20 and --bot-floor 1-100, got %v and %d", c.BotK, c.BotFloor)
 	}
 	if c.WakeHold <= 0 || c.ProbeTimeout <= 0 {
