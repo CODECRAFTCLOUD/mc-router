@@ -76,4 +76,12 @@ type Config struct {
 	SimplifySRV bool `default:"false" usage:"Simplify fully qualified SRV records for mapping"`
 
 	Webhook WebhookConfig `usage:"Webhook configuration"`
+
+	// Bot-join protection (uniz fork). An empty store address turns it off.
+	BotStoreAddr      string  `usage:"host:port of the router state store (Dragonfly) for bot-join protection; empty turns the protection off"`
+	BotStorePassword  string  `usage:"Password for the router state store. It is HIGHLY recommended to pass as an environment variable."`
+	NodeName          string  `usage:"Name of the node this replica runs on; keys the saved bot-join detector state. Required with --bot-store-addr"`
+	BotK              float64 `default:"6" usage:"Bot-join detector k (standard deviations above the baseline), used until the store's settings key is read"`
+	BotFloor          int     `default:"5" usage:"Bot-join detector floor (distinct unknown sources a second), used until the store's settings key is read"`
+	BotJavaMitigation bool    `default:"false" usage:"Challenge unknown joins to a server under a bot-join attack, until the store's settings key is read"`
 }

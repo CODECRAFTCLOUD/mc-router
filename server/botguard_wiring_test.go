@@ -1,0 +1,525 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	mrserver "github.com/alicebob/miniredis/v2/server"
+	"github.com/itzg/mc-router/botguard"
+	"github.com/itzg/mc-router/mcproto"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
+)
+
+const (
+	botHost    = "mc.example.com"
+	botID      = "abc123"
+	botSrc     = "1.2.3.4" // public, so a trusted PROXY source may be known-good
+	backendHi  = "backend-says-hi"
+	intentPing = mcproto.State(1)
+	intentJoin = mcproto.State(2)
+	intentXfer = mcproto.State(3)
+)
+
+type botClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *botClock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *botClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+type botLabOpts struct {
+	target     ScalingTarget // default: the k8s target game:mc-<botID>
+	noTarget   bool
+	asleep     bool // the backend refuses; the waker reports on woke
+	mint       bool
+	mitigation bool
+	untrusted  bool // the router does not trust the test client's PROXY header
+}
+
+type botLab struct {
+	c        *Connector
+	routes   IRoutes
+	guard    *botguard.Guard
+	store    *botguard.Store
+	m        *botguard.Metrics
+	mr       *miniredis.Miniredis
+	clk      *botClock
+	addr     string
+	backend  string
+	woke     chan struct{}
+	accepted atomic.Int32
+}
+
+// newBotLab runs a real PROXY-protocol listener in front of one routed server,
+// with the bot guard on a miniredis store. The backend greets every connection
+// with a login Disconnect carrying backendHi, so a client can tell "proxied to
+// the backend" from "kicked by the router".
+func newBotLab(t *testing.T, o botLabOpts) *botLab {
+	t.Helper()
+	l := &botLab{clk: &botClock{t: time.Unix(1_800_000_000, 0)}, woke: make(chan struct{}, 8)}
+
+	l.mr = miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: l.mr.Addr(), ContextTimeoutEnabled: true})
+	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, client.Ping(t.Context()).Err())
+	var err error
+	l.store, err = botguard.NewStore(client)
+	require.NoError(t, err)
+	l.store.SetTimeoutForTest(time.Second)
+	l.m = botguard.NewMetrics(prometheus.NewRegistry(), "mc_router", false)
+	l.guard = botguard.New(botguard.Config{Router: "mc-router", Node: "node-a", Now: l.clk.now,
+		Defaults: botguard.Settings{JavaMitigation: o.mitigation, K: 6, Floor: 5}}, l.store, l.m)
+
+	l.backend = "127.0.0.1:1" // refuses at once: the probe treats the server as asleep
+	if !o.asleep {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+		l.backend = ln.Addr().String()
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer conn.Close()
+					// the wake path's probe dials and closes without a PROXY header
+					var b [1]byte
+					if _, err := conn.Read(b[:]); err != nil {
+						return
+					}
+					l.accepted.Add(1)
+					_ = mcproto.WriteLoginDisconnect(conn, `{"text":"`+backendHi+`"}`)
+					_, _ = io.Copy(io.Discard, conn)
+				}()
+			}
+		}()
+	}
+
+	l.routes = NewRoutes(t.Context())
+	l.routes.WithBotTracker(l.guard)
+	waker := func(ctx context.Context) (string, error) {
+		if o.asleep {
+			l.woke <- struct{}{}
+			return "", nil
+		}
+		return l.backend, nil
+	}
+	target := o.target
+	if target == nil && !o.noTarget {
+		target = NewK8sScalingTarget("game", "mc-"+botID)
+	}
+	l.routes.CreateMapping(botHost, l.backend, target, waker, nil, "", "")
+	l.routes.SetKnownGoodMint(botHost, o.mint)
+
+	l.c = NewConnector(t.Context(), l.routes, nil, discardMetricsBuilder{}.BuildConnectorMetrics(), true, false, nil, false)
+	trusted := []string{"127.0.0.0/8"}
+	if o.untrusted {
+		trusted = []string{"192.0.2.0/24"}
+	}
+	l.c.UseReceiveProxyProto(parseTrustedProxyNets(trusted))
+	l.c.UseBotGuard(l.guard, l.store, l.m)
+	l.c.bot.now = l.clk.now
+
+	ln, err := l.c.createListener("127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	l.addr = ln.Addr().String()
+	go l.c.acceptConnections(ln, 0)
+	return l
+}
+
+// dial opens a connection from src through the PROXY listener and sends a
+// handshake with the given intent (and a Login Start for intent 2).
+func (l *botLab) dial(t *testing.T, src string, intent mcproto.State) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", l.addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = fmt.Fprintf(conn, "PROXY TCP4 %s 10.0.0.1 40000 25565\r\n", src)
+	require.NoError(t, err)
+	require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) {
+		_ = mcproto.WriteVarInt(w, 758)
+		_ = mcproto.WriteString(w, botHost)
+		_, _ = w.Write([]byte{0x63, 0xdd})
+		_ = mcproto.WriteVarInt(w, int32(intent))
+	}))
+	switch intent {
+	case intentJoin:
+		require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) { _ = mcproto.WriteString(w, "steve") }))
+	case intentPing:
+		require.NoError(t, writeTestPacket(conn, 0x00, nil))
+	}
+	return conn
+}
+
+// reply reads the first login Disconnect on conn and returns its text ("" when
+// none arrived).
+func reply(conn net.Conn) string {
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	frame, err := mcproto.ReadFrame(bufio.NewReader(conn), &net.TCPAddr{})
+	if err != nil {
+		return ""
+	}
+	r := strings.NewReader(string(frame.Payload))
+	if id, err := mcproto.ReadVarInt(r); err != nil || id != mcproto.PacketIdLoginDisconnect {
+		return ""
+	}
+	s, _ := mcproto.ReadString(r)
+	var chat struct{ Text string }
+	if json.Unmarshal([]byte(s), &chat) != nil {
+		return s
+	}
+	return chat.Text
+}
+
+// join is one attempt from src; it returns what the client was told.
+func (l *botLab) join(t *testing.T, src string, intent mcproto.State) string {
+	t.Helper()
+	conn := l.dial(t, src, intent)
+	defer conn.Close()
+	return reply(conn)
+}
+
+func (l *botLab) attempts(kind string) float64 {
+	return testutil.ToFloat64(l.m.JoinAttempts.WithLabelValues(botID, kind))
+}
+
+func assertAttackKick(t *testing.T, got string) {
+	t.Helper()
+	assert.Contains(t, got, "เซิร์ฟเวอร์นี้กำลังถูกโจมตีด้วยบอท — รอ 5 วินาทีแล้วกด Join ใหม่ได้เลย")
+	assert.Contains(t, got, "This server is under a bot attack — wait 5 seconds, then join again.")
+}
+
+func TestBotJoinUnknownKickedThenAdmittedAfter5s(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: true})
+	l.guard.ForceAttackForTest(botID)
+
+	assertAttackKick(t, l.join(t, botSrc, intentJoin))
+	assert.Equal(t, int32(0), l.accepted.Load(), "nothing is dialled for a kicked attempt")
+	l.clk.advance(5 * time.Second)
+	assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin), "the retry 5 s later reaches the backend")
+	assert.Equal(t, 2.0, l.attempts("unknown"))
+}
+
+func TestBotJoinRetryUnder5sNeverPasses(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: true})
+	l.guard.ForceAttackForTest(botID)
+
+	assertAttackKick(t, l.join(t, botSrc, intentJoin))
+	for range 5 {
+		l.clk.advance(4 * time.Second)
+		assertAttackKick(t, l.join(t, botSrc, intentJoin))
+	}
+	assert.Equal(t, int32(0), l.accepted.Load())
+}
+
+func TestBotJoinKnownGoodPassesFirstTry(t *testing.T) {
+	t.Run("trusted PROXY source", func(t *testing.T) {
+		l := newBotLab(t, botLabOpts{mitigation: true})
+		require.NoError(t, l.mr.Set("kg:"+botSrc, "other-server"))
+		l.guard.ForceAttackForTest(botID)
+
+		assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+		assert.Equal(t, 1.0, l.attempts("known"))
+		assert.Equal(t, 0.0, l.attempts("unknown"))
+	})
+
+	t.Run("a PROXY header from an untrusted peer never matches", func(t *testing.T) {
+		l := newBotLab(t, botLabOpts{mitigation: true, untrusted: true})
+		require.NoError(t, l.mr.Set("kg:"+botSrc, "other-server"))
+		l.guard.ForceAttackForTest(botID)
+
+		assertAttackKick(t, l.join(t, botSrc, intentJoin))
+		assert.Equal(t, 1.0, l.attempts("unknown"))
+	})
+}
+
+func TestBotJoinStatusPingDoesNotTouchRejoin(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: true})
+	l.guard.ForceAttackForTest(botID)
+
+	assertAttackKick(t, l.join(t, botSrc, intentJoin))
+	l.clk.advance(3 * time.Second)
+	assert.Equal(t, backendHi, l.join(t, botSrc, intentPing), "a status ping is proxied, never challenged")
+	l.clk.advance(2 * time.Second)
+	assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin), "5 s still counts from the first attempt")
+	assert.Equal(t, 2.0, l.attempts("unknown"), "the ping is not a join attempt")
+}
+
+func TestBotJoinTransferIntentIsChallenged(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: true})
+	l.guard.ForceAttackForTest(botID)
+
+	assertAttackKick(t, l.join(t, botSrc, intentXfer))
+	assert.Equal(t, 1.0, l.attempts("unknown"))
+}
+
+func TestBotJoinNoServerIDProxiesAsToday(t *testing.T) {
+	cases := map[string]botLabOpts{
+		"k8s Service not named mc-<id>": {target: NewK8sScalingTarget("game", "velocity")},
+		"k8s Service named mc-":         {target: NewK8sScalingTarget("game", "mc-")},
+		"no scaling target":             {noTarget: true},
+	}
+	for name, o := range cases {
+		t.Run(name, func(t *testing.T) {
+			o.mitigation = true
+			l := newBotLab(t, o)
+			l.guard.ForceAttackForTest(botID)
+			assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+			assert.Equal(t, 0, testutil.CollectAndCount(l.m.JoinAttempts), "nothing counted")
+		})
+	}
+
+	t.Run("default route", func(t *testing.T) {
+		l := newBotLab(t, botLabOpts{mitigation: true})
+		l.guard.ForceAttackForTest(botID)
+		require.True(t, l.routes.RemoveMapping(botHost))
+		l.routes.SetDefaultRoute(l.backend, NewK8sScalingTarget("game", "mc-"+botID), nil, nil, "", "")
+		assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+		assert.Equal(t, 0, testutil.CollectAndCount(l.m.JoinAttempts), "nothing counted")
+	})
+}
+
+func TestBotJoinStoreDownAdmitsAndWakes(t *testing.T) {
+	t.Run("store closed: an asleep server under attack wakes on one join", func(t *testing.T) {
+		l := newBotLab(t, botLabOpts{mitigation: true, asleep: true})
+		l.guard.ForceAttackForTest(botID)
+		l.mr.Close()
+
+		got := l.join(t, botSrc, intentJoin)
+		assert.Contains(t, got, defaultWakeMessage)
+		select {
+		case <-l.woke:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the server was not woken")
+		}
+		assert.Equal(t, 1.0, l.attempts("unknown"))
+	})
+
+	t.Run("known-good lookup error: counted as unknown, never challenged", func(t *testing.T) {
+		l := newBotLab(t, botLabOpts{mitigation: true})
+		l.guard.ForceAttackForTest(botID)
+		failOn(l.mr, "EXISTS")
+
+		assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+		assert.Equal(t, 1.0, l.attempts("unknown"))
+	})
+
+	t.Run("rejoin read error: admitted", func(t *testing.T) {
+		l := newBotLab(t, botLabOpts{mitigation: true})
+		l.guard.ForceAttackForTest(botID)
+		failOn(l.mr, "GET")
+
+		assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+	})
+}
+
+// failOn makes miniredis answer one command with an error.
+func failOn(mr *miniredis.Miniredis, cmd string) {
+	mr.Server().SetPreHook(func(p *mrserver.Peer, c string, _ ...string) bool {
+		if strings.EqualFold(c, cmd) {
+			p.WriteError("ERR injected")
+			return true
+		}
+		return false
+	})
+}
+
+func TestBotJoinMitigationOffNeverKicks(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: false})
+	l.guard.ForceAttackForTest(botID)
+
+	assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+	assert.Equal(t, 1.0, l.attempts("unknown"), "detection still counts")
+}
+
+func TestBotJoinMintsAfterTenMinutesOnlyWhenAnnotated(t *testing.T) {
+	cases := []struct {
+		name   string
+		o      botLabOpts
+		intent mcproto.State
+		held   time.Duration
+		minted bool
+	}{
+		{"annotated, 10 min", botLabOpts{mint: true}, intentJoin, 10 * time.Minute, true},
+		{"annotated, transfer, 10 min", botLabOpts{mint: true}, intentXfer, 10 * time.Minute, true},
+		{"annotated, just under 10 min", botLabOpts{mint: true}, intentJoin, 10*time.Minute - time.Second, false},
+		{"not annotated, 10 min", botLabOpts{mint: false}, intentJoin, 10 * time.Minute, false},
+		{"untrusted source, 10 min", botLabOpts{mint: true, untrusted: true}, intentJoin, 10 * time.Minute, false},
+		{"status connection, 10 min", botLabOpts{mint: true}, intentPing, 10 * time.Minute, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newBotLab(t, tc.o)
+			conn := l.dial(t, botSrc, tc.intent)
+			require.Equal(t, backendHi, reply(conn), "the session is open")
+			l.clk.advance(tc.held)
+			require.NoError(t, conn.Close())
+			require.Eventually(t, func() bool { return atomic.LoadInt32(&l.c.totalActiveConnections) == 0 },
+				3*time.Second, 10*time.Millisecond, "the session ended")
+
+			minted := func() bool { return l.mr.Exists("kg:" + botSrc) }
+			if tc.minted {
+				require.Eventually(t, minted, 2*time.Second, 10*time.Millisecond)
+				v, _ := l.mr.Get("kg:" + botSrc)
+				assert.Equal(t, botID, v, "the entry records the server that qualified it")
+				assert.Equal(t, 1.0, testutil.ToFloat64(l.m.KnownGoodAdded.WithLabelValues(botID)))
+			} else {
+				assert.Never(t, minted, 300*time.Millisecond, 10*time.Millisecond)
+				assert.Equal(t, 0, testutil.CollectAndCount(l.m.KnownGoodAdded))
+			}
+		})
+	}
+}
+
+func TestBotJoinCountsAgainAfterRouteReturns(t *testing.T) {
+	l := newBotLab(t, botLabOpts{})
+	assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+	assert.Equal(t, 1.0, l.attempts("unknown"))
+
+	require.True(t, l.routes.RemoveMapping(botHost))
+	assert.Equal(t, 0, testutil.CollectAndCount(l.m.JoinAttempts), "the last route's removal forgot the server")
+
+	l.routes.CreateMapping(botHost, l.backend, NewK8sScalingTarget("game", "mc-"+botID),
+		func(context.Context) (string, error) { return l.backend, nil }, nil, "", "")
+	assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+	assert.Equal(t, 1.0, l.attempts("unknown"), "counted again once the route is back")
+}
+
+type fakeBotTracker struct {
+	mu      sync.Mutex
+	tracked []string
+	forgot  []string
+}
+
+func (f *fakeBotTracker) Track(id string) {
+	f.mu.Lock()
+	f.tracked = append(f.tracked, id)
+	f.mu.Unlock()
+}
+func (f *fakeBotTracker) Forget(id string) {
+	f.mu.Lock()
+	f.forgot = append(f.forgot, id)
+	f.mu.Unlock()
+}
+
+func TestRoutesForgetOnLastRouteOnly(t *testing.T) {
+	target := func(id string) ScalingTarget { return NewK8sScalingTarget("game", "mc-"+id) }
+	setup := func(t *testing.T) (IRoutes, *fakeBotTracker) {
+		f := &fakeBotTracker{}
+		r := NewRoutes(t.Context())
+		r.WithBotTracker(f)
+		r.CreateMapping("a.com", "a:25565", target("x"), nil, nil, "", "")
+		r.CreateMapping("b.com", "a:25565", target("x"), nil, nil, "", "")
+		return r, f
+	}
+
+	t.Run("removing one of two routes keeps the server; the last forgets it", func(t *testing.T) {
+		r, f := setup(t)
+		assert.Contains(t, f.tracked, "x")
+		r.RemoveMapping("a.com")
+		assert.Empty(t, f.forgot)
+		r.RemoveMapping("b.com")
+		assert.Equal(t, []string{"x"}, f.forgot)
+	})
+
+	t.Run("Reset forgets every server", func(t *testing.T) {
+		r, f := setup(t)
+		r.CreateMapping("c.com", "c:25565", target("y"), nil, nil, "", "")
+		r.Reset()
+		assert.ElementsMatch(t, []string{"x", "y"}, f.forgot)
+	})
+
+	t.Run("UpdateMapping to another id forgets the old one once no route has it", func(t *testing.T) {
+		r, f := setup(t)
+		r.UpdateMapping("a.com", "a:25565", target("x"), nil, nil, "", "")
+		assert.Empty(t, f.forgot, "same id")
+		r.UpdateMapping("a.com", "a:25565", target("y"), nil, nil, "", "")
+		assert.Empty(t, f.forgot, "b.com still routes x")
+		assert.Contains(t, f.tracked, "y")
+		r.UpdateMapping("b.com", "a:25565", target("y"), nil, nil, "", "")
+		assert.Equal(t, []string{"x"}, f.forgot)
+	})
+
+	t.Run("routes without a server id are never tracked", func(t *testing.T) {
+		f := &fakeBotTracker{}
+		r := NewRoutes(t.Context())
+		r.WithBotTracker(f)
+		r.CreateMapping("a.com", "a:25565", nil, nil, nil, "", "")
+		r.CreateMapping("b.com", "a:25565", NewK8sScalingTarget("game", "velocity"), nil, nil, "", "")
+		r.RemoveMapping("a.com")
+		r.RemoveMapping("b.com")
+		assert.Empty(t, f.tracked)
+		assert.Empty(t, f.forgot)
+	})
+}
+
+func TestK8sReadsMintAnnotationAndServerID(t *testing.T) {
+	svc := func(name, mint string) *v1.Service {
+		s := &v1.Service{}
+		ann := `"mc-router.itzg.me/externalServerName": "a.com,b.com"`
+		if mint != "" {
+			ann += `, "uniz.host/knownGoodMint": "` + mint + `"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(`{"metadata": {"name": "`+name+`", "namespace": "game", "annotations": {`+ann+`}}, "spec":{"clusterIP": "10.0.0.5"}}`), s))
+		return s
+	}
+	routes := NewRoutes(t.Context())
+	w := &K8sWatcher{routesHandler: routes}
+
+	w.handleAdd(svc("mc-abc", "true"))
+	for _, host := range []string{"a.com", "b.com"} {
+		id, mint := routes.GetBotGuardInfo(host)
+		assert.Equal(t, "abc", id, host)
+		assert.True(t, mint, host)
+	}
+
+	w.handleUpdate(svc("mc-abc", "true"), svc("mc-abc", ""))
+	id, mint := routes.GetBotGuardInfo("a.com")
+	assert.Equal(t, "abc", id)
+	assert.False(t, mint, "annotation removed")
+
+	w.handleUpdate(svc("mc-abc", ""), svc("mc-abc", "false"))
+	_, mint = routes.GetBotGuardInfo("a.com")
+	assert.False(t, mint)
+
+	w.handleUpdate(svc("mc-abc", "false"), svc("velocity", "true"))
+	id, _ = routes.GetBotGuardInfo("a.com")
+	assert.Equal(t, "", id, "not a mc-<id> Service")
+}
+
+func TestNewServerBotStore(t *testing.T) {
+	t.Run("empty store address: the feature is off", func(t *testing.T) {
+		s, err := NewServer(t.Context(), &Config{})
+		require.NoError(t, err)
+		assert.Nil(t, s.connector.bot)
+	})
+
+	t.Run("a store address without a node name is refused", func(t *testing.T) {
+		_, err := NewServer(t.Context(), &Config{BotStoreAddr: "127.0.0.1:6379"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "NODE_NAME")
+	})
+}

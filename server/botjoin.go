@@ -1,0 +1,108 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"time"
+
+	"github.com/itzg/mc-router/botguard"
+	"github.com/itzg/mc-router/mcproto"
+	"github.com/pires/go-proxyproto"
+)
+
+// botAttackMessage is the kick for an unknown join to a server under a bot-join
+// attack (owner, 2026-12-09).
+const botAttackMessage = "⚠ เซิร์ฟเวอร์นี้กำลังถูกโจมตีด้วยบอท — รอ 5 วินาทีแล้วกด Join ใหม่ได้เลย\n" +
+	"⚠ This server is under a bot attack — wait 5 seconds, then join again."
+
+// knownGoodSession is how long a session must stay open to mint its source.
+const knownGoodSession = 10 * time.Minute
+
+var botAttackJSON = func() string {
+	b, _ := json.Marshal(map[string]string{"text": botAttackMessage})
+	return string(b)
+}()
+
+// botJoin is the bot-join protection wired into the connector (uniz fork).
+type botJoin struct {
+	guard *botguard.Guard
+	store *botguard.Store
+	m     *botguard.Metrics
+	now   func() time.Time
+}
+
+// UseBotGuard turns on bot-join detection, the rejoin challenge and known-good
+// minting.
+func (c *Connector) UseBotGuard(g *botguard.Guard, st *botguard.Store, m *botguard.Metrics) {
+	c.bot = &botJoin{guard: g, store: st, m: m, now: time.Now}
+}
+
+// isJoinIntent is a handshake for login (2) or transfer (3; mcproto has no
+// constant for it).
+func isJoinIntent(s mcproto.State) bool {
+	return s == mcproto.StateLogin || s == 3
+}
+
+// botSource returns the key a client is counted and challenged under, and
+// whether it may record or match known-good.
+func (c *Connector) botSource(frontendConn net.Conn, clientAddr net.Addr) (key string, ok bool) {
+	tcp, isTCP := clientAddr.(*net.TCPAddr)
+	if !isTCP {
+		return clientAddr.String(), false
+	}
+	ip := tcp.AddrPort().Addr().Unmap()
+	if key, ok := botguard.Source(ip, c.proxiedFromTrustedNet(frontendConn)); ok {
+		return key, true
+	}
+	return ip.String(), false
+}
+
+// proxiedFromTrustedNet reports whether the client address came from a PROXY
+// header the listener used because the peer is in --trusted-proxies. Without
+// trusted proxies createProxyProtoPolicy uses every header, so none is trusted.
+func (c *Connector) proxiedFromTrustedNet(conn net.Conn) bool {
+	pc, ok := conn.(*proxyproto.Conn)
+	if !ok || len(c.trustedProxyNets) == 0 {
+		return false
+	}
+	h := pc.ProxyHeader() // nil when the policy ignored the header
+	return h != nil && !h.Command.IsLocal()
+}
+
+// admit counts one join attempt and, while the server is under attack and the
+// Java mitigation is on, runs the rejoin challenge for an unknown source. It
+// returns false after kicking. Any store error lets the attempt through.
+func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src string, srcOK bool) bool {
+	var known bool
+	var err error
+	if srcOK {
+		known, err = b.store.KnownGood(ctx, src)
+	}
+	b.guard.Attempt(serverID, src, known)
+	if known || err != nil || !b.guard.Settings().JavaMitigation || !b.guard.UnderAttack(serverID) {
+		return true
+	}
+	if pass, err := b.store.Rejoin(ctx, serverID, src, b.now()); pass || err != nil {
+		return true
+	}
+	_ = mcproto.WriteLoginDisconnect(conn, botAttackJSON)
+	return false
+}
+
+// mint records src as known-good, in the background, when its session began at
+// least 10 minutes ago on a route that still mints for the same server.
+func (b *botJoin) mint(ctx context.Context, routes IRoutes, resolvedHost, serverID, src string, began time.Time) {
+	if b.now().Sub(began) < knownGoodSession {
+		return
+	}
+	if id, mint := routes.GetBotGuardInfo(resolvedHost); !mint || id != serverID {
+		return
+	}
+	go func() {
+		// the session may have ended because the router is stopping
+		if added, _ := b.store.MarkKnownGood(context.WithoutCancel(ctx), src, serverID); added {
+			b.m.KnownGoodAdded.WithLabelValues(serverID).Inc()
+		}
+	}()
+}

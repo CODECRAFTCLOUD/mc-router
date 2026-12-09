@@ -35,6 +35,9 @@ const (
 	// wake-ux (uniz fork): per-server kick-on-wake message + wake allowlist.
 	AnnotationWakeMessage          = "mc-router.itzg.me/wakeMessage"
 	AnnotationAutoScaleUpAllowList = "mc-router.itzg.me/autoScaleUpAllowList"
+	// AnnotationKnownGoodMint (uniz fork): "true" on the Services of funded
+	// servers, whose long sessions mint known-good sources.
+	AnnotationKnownGoodMint = "uniz.host/knownGoodMint"
 )
 
 // K8sWatcher is a RouteFinder that can find routes from kubernetes services.
@@ -223,6 +226,7 @@ func (w *K8sWatcher) handleUpdate(oldObj any, newObj any) {
 		if newRS.externalServiceName != "" {
 			w.routesHandler.UpdateMapping(newRS.externalServiceName, newRS.containerEndpoint, newRS.scalingTarget, newRS.autoScaleUp, newRS.autoScaleDown, newRS.autoScaleAsleepMOTD, newRS.autoScaleLoadingMOTD)
 			w.routesHandler.SetWakeConfig(newRS.externalServiceName, newRS.wakeMessage, newRS.wakeAllowlist)
+			w.routesHandler.SetKnownGoodMint(newRS.externalServiceName, newRS.knownGoodMint)
 		} else {
 			w.routesHandler.SetDefaultRoute(newRS.containerEndpoint, newRS.scalingTarget, newRS.autoScaleUp, newRS.autoScaleDown, newRS.autoScaleAsleepMOTD, newRS.autoScaleLoadingMOTD)
 		}
@@ -255,6 +259,7 @@ func (w *K8sWatcher) handleAdd(obj any) {
 			if routableService.externalServiceName != "" {
 				w.routesHandler.CreateMapping(routableService.externalServiceName, routableService.containerEndpoint, routableService.scalingTarget, routableService.autoScaleUp, routableService.autoScaleDown, routableService.autoScaleAsleepMOTD, routableService.autoScaleLoadingMOTD)
 				w.routesHandler.SetWakeConfig(routableService.externalServiceName, routableService.wakeMessage, routableService.wakeAllowlist)
+				w.routesHandler.SetKnownGoodMint(routableService.externalServiceName, routableService.knownGoodMint)
 			} else {
 				w.routesHandler.SetDefaultRoute(routableService.containerEndpoint, routableService.scalingTarget, routableService.autoScaleUp, routableService.autoScaleDown, routableService.autoScaleAsleepMOTD, routableService.autoScaleLoadingMOTD)
 			}
@@ -272,6 +277,7 @@ type routableService struct {
 	autoScaleLoadingMOTD string
 	wakeMessage          string
 	wakeAllowlist        []string
+	knownGoodMint        bool
 }
 
 func (r *routableService) String() string {
@@ -379,6 +385,7 @@ func (w *K8sWatcher) buildDetails(service *core.Service, externalServiceName str
 		autoScaleLoadingMOTD: autoScaleLoadingMOTD,
 		wakeMessage:          wakeMessage,
 		wakeAllowlist:        wakeAllowlist,
+		knownGoodMint:        service.Annotations[AnnotationKnownGoodMint] == "true",
 	}
 	return rs
 }

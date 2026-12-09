@@ -70,6 +70,10 @@ func (m *MockedRoutesHandler) SetWakeConfig(serverAddress string, wakeMessage st
 	// the wake-config roundtrip is covered on the real routesImpl in routes_test.go.
 }
 
+func (m *MockedRoutesHandler) SetKnownGoodMint(serverAddress string, mint bool) {
+	// no-op, like SetWakeConfig: the mint flag is covered on the real routesImpl.
+}
+
 func (m *MockedRoutesHandler) UpdateMapping(serverAddress string, backend string, scalingTarget ScalingTarget, waker WakerFunc, sleeper SleeperFunc, asleepMOTD string, loadingMOTD string) {
 	m.MethodCalled("UpdateMapping", serverAddress, backend, scalingTarget, waker, sleeper, asleepMOTD, loadingMOTD)
 	if m.routes == nil {

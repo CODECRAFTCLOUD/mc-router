@@ -449,6 +449,20 @@ func (m *MockRoutes) SetWakeConfig(serverAddress string, wakeMessage string, wak
 	m.MethodCalled("SetWakeConfig", serverAddress, wakeMessage, wakeAllowlist)
 }
 
+func (m *MockRoutes) SetKnownGoodMint(serverAddress string, mint bool) {
+	m.MethodCalled("SetKnownGoodMint", serverAddress, mint)
+}
+
+func (m *MockRoutes) GetBotGuardInfo(serverAddress string) (string, bool) {
+	args := m.MethodCalled("GetBotGuardInfo", serverAddress)
+	return args.String(0), args.Bool(1)
+}
+
+func (m *MockRoutes) WithBotTracker(tracker BotTracker) IRoutes {
+	args := m.MethodCalled("WithBotTracker", tracker)
+	return args.Get(0).(IRoutes)
+}
+
 func (m *MockRoutes) SetCountdownDeadline(serverAddress string, deadline time.Time) {
 	m.MethodCalled("SetCountdownDeadline", serverAddress, deadline)
 }

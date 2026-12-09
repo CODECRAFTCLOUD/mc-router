@@ -8,6 +8,9 @@ import (
 	"runtime/pprof"
 	"strconv"
 
+	"github.com/itzg/mc-router/botguard"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 )
 
@@ -55,6 +58,30 @@ func NewServer(ctx context.Context, config *Config) (*Server, error) {
 	metricsBuilder := NewMetricsBuilder(config.MetricsBackend, &config.MetricsBackendConfig)
 
 	routes := NewRoutes(ctx)
+
+	// Bot-join protection (uniz fork): off when no store address is set.
+	var botGuard *botguard.Guard
+	var botStore *botguard.Store
+	var botMetrics *botguard.Metrics
+	if config.BotStoreAddr != "" {
+		if config.NodeName == "" {
+			return nil, fmt.Errorf("--bot-store-addr needs --node-name (NODE_NAME)")
+		}
+		botStore, err = botguard.NewStore(redis.NewClient(&redis.Options{
+			Addr: config.BotStoreAddr, Password: config.BotStorePassword, ContextTimeoutEnabled: true}))
+		if err != nil {
+			return nil, err
+		}
+		// mc-router's /metrics serves the default registry (api_server.go)
+		botMetrics = botguard.NewMetrics(prometheus.DefaultRegisterer, "mc_router", false)
+		botGuard = botguard.New(botguard.Config{Router: "mc-router", Node: config.NodeName,
+			Defaults: botguard.Settings{JavaMitigation: config.BotJavaMitigation, K: config.BotK, Floor: config.BotFloor}},
+			botStore, botMetrics)
+		routes.WithBotTracker(botGuard)
+		go botGuard.Run(ctx)
+		logrus.WithField("store", config.BotStoreAddr).WithField("node", config.NodeName).
+			Info("Bot-join protection on")
+	}
 
 	webhookScalerConfigured := config.AutoScale.Webhook.Url != ""
 	downScalerEnabled := (config.AutoScale.Down && (config.InKubeCluster || config.KubeConfig != "" || config.InDocker || config.InDockerSwarm)) || webhookScalerConfigured
@@ -108,6 +135,9 @@ func NewServer(ctx context.Context, config *Config) (*Server, error) {
 	connector := NewConnector(ctx, routes, downscaler, metricsBuilder.BuildConnectorMetrics(), config.UseProxyProtocol, config.RecordLogins, autoScaleAllowDenyConfig, config.AutoScale.StatusResetsDownTimer)
 
 	connector.UseBackendDialTimeout(config.BackendDialTimeout)
+	if botGuard != nil {
+		connector.UseBotGuard(botGuard, botStore, botMetrics)
+	}
 	connector.UseAsleepMOTD(config.AutoScale.AsleepMOTD)
 	connector.UseLoadingMOTD(config.AutoScale.LoadingMOTD)
 

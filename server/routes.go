@@ -37,6 +37,10 @@ type RoutesHandler interface {
 	// SetWakeConfig attaches the per-server wake message + wake allowlist (uniz
 	// fork) to an existing mapping, out of band from CreateMapping.
 	SetWakeConfig(serverAddress string, wakeMessage string, wakeAllowlist []string)
+	// SetKnownGoodMint sets whether sessions on this route may mint known-good
+	// sources (uniz fork; the uniz.host/knownGoodMint annotation), out of band
+	// from CreateMapping like SetWakeConfig.
+	SetKnownGoodMint(serverAddress string, mint bool)
 	// RemoveMapping requests that the serverAddress be removed from routes.
 	// Returns true if the route existed.
 	RemoveMapping(serverAddress string) bool
@@ -73,6 +77,10 @@ type IRoutes interface {
 	// (uniz fork) to the connector.
 	GetWakeMessage(serverAddress string) string
 	GetWakeAllowlist(serverAddress string) []string
+	// GetBotGuardInfo returns the uniz server id of a mapping ("" when it has
+	// none: the default route, or a target other than a k8s Service mc-<id>) and
+	// whether its sessions mint known-good sources.
+	GetBotGuardInfo(serverAddress string) (serverID string, mint bool)
 	SetCountdownDeadline(serverAddress string, deadline time.Time)
 	SimplifySRV(srvEnabled bool)
 	// BulkRegister registers a set of static mappings, attaching the scaler's waker/sleeper pair. nil-safe: a nil scaler registers without autoscaling.
@@ -81,6 +89,14 @@ type IRoutes interface {
 
 	WithDownScaler(downScaler IDownScaler) IRoutes
 	WithListener(listener RoutesListener) IRoutes
+	WithBotTracker(tracker BotTracker) IRoutes
+}
+
+// BotTracker is told when a server id gets a route and when its last route
+// goes (*botguard.Guard).
+type BotTracker interface {
+	Track(serverID string)
+	Forget(serverID string)
 }
 
 func NewRoutes(ctx context.Context) IRoutes {
@@ -104,6 +120,10 @@ type mapping struct {
 	// from Service annotations, out of band from CreateMapping.
 	wakeMessage   string
 	wakeAllowlist []string
+	// bot-join protection (uniz fork): the server id from a k8s target
+	// <ns>:mc-<id>, and whether its sessions mint known-good sources.
+	serverID string
+	mint     bool
 }
 
 type routesImpl struct {
@@ -114,6 +134,7 @@ type routesImpl struct {
 	simplifySRV     bool
 	downScaler      IDownScaler
 	routesListeners []RoutesListener
+	bots            BotTracker
 }
 
 // WithDownScaler sets the optional down scaler for the routes. The down scaler is used to scale down servers when they are no longer needed.
@@ -149,7 +170,14 @@ func (r *routesImpl) Reset() {
 		}
 	}
 
+	ids := make(map[string]struct{})
+	for _, m := range r.mappings {
+		ids[m.serverID] = struct{}{}
+	}
 	r.mappings = make(map[string]mapping)
+	for id := range ids {
+		r.retargetLocked(id, "")
+	}
 
 	for _, listener := range r.routesListeners {
 		listener.OnDefaultRouteRemoved()
@@ -307,6 +335,66 @@ func (r *routesImpl) SetWakeConfig(serverAddress string, wakeMessage string, wak
 	r.mappings[serverAddress] = m
 }
 
+func (r *routesImpl) WithBotTracker(tracker BotTracker) IRoutes {
+	r.Lock()
+	defer r.Unlock()
+	r.bots = tracker
+	return r
+}
+
+func (r *routesImpl) SetKnownGoodMint(serverAddress string, mint bool) {
+	r.Lock()
+	defer r.Unlock()
+	serverAddress = strings.ToLower(serverAddress)
+	if m, ok := r.mappings[serverAddress]; ok {
+		m.mint = mint
+		r.mappings[serverAddress] = m
+	}
+}
+
+// GetBotGuardInfo looks up a mapping only, by the host routing resolved: the
+// default route never carries a server id.
+func (r *routesImpl) GetBotGuardInfo(serverAddress string) (string, bool) {
+	r.RLock()
+	defer r.RUnlock()
+	m := r.mappings[serverAddress]
+	return m.serverID, m.mint
+}
+
+// serverIDOf returns the uniz server id of a k8s Service named mc-<id>, else "".
+func serverIDOf(target ScalingTarget) string {
+	t, ok := target.(*K8sScalingTarget)
+	if !ok || t == nil {
+		return ""
+	}
+	id, _ := strings.CutPrefix(t.serviceName, "mc-")
+	if id == t.serviceName { // no mc- prefix
+		return ""
+	}
+	return id
+}
+
+// retargetLocked tells the bot tracker that a mapping's server id went from old
+// to now (either may be ""): now is tracked, and old is forgotten once no
+// mapping has it. Call with the lock held, after the mappings are written.
+func (r *routesImpl) retargetLocked(old, now string) {
+	if r.bots == nil {
+		return
+	}
+	if now != "" {
+		r.bots.Track(now)
+	}
+	if old == "" || old == now {
+		return
+	}
+	for _, m := range r.mappings {
+		if m.serverID == old {
+			return
+		}
+	}
+	r.bots.Forget(old)
+}
+
 func (r *routesImpl) SetCountdownDeadline(serverAddress string, deadline time.Time) {
 	r.Lock()
 	defer r.Unlock()
@@ -427,6 +515,7 @@ func (r *routesImpl) RemoveMapping(serverAddress string) bool {
 			r.downScaler.Cancel(m.scalingTarget)
 		}
 		delete(r.mappings, serverAddress)
+		r.retargetLocked(m.serverID, "")
 
 		for _, listener := range r.routesListeners {
 			listener.OnRouteRemoved(serverAddress)
@@ -449,7 +538,9 @@ func (r *routesImpl) CreateMapping(serverAddress string, backend string, scaling
 		"backend":       backend,
 	}).Info("Created route mapping")
 	previous, hasPrevious := r.mappings[serverAddress]
-	r.mappings[serverAddress] = mapping{backend: backend, scalingTarget: scalingTarget, waker: waker, sleeper: sleeper, asleepMOTD: asleepMOTD, loadingMOTD: loadingMOTD}
+	serverID := serverIDOf(scalingTarget)
+	r.mappings[serverAddress] = mapping{backend: backend, scalingTarget: scalingTarget, waker: waker, sleeper: sleeper, asleepMOTD: asleepMOTD, loadingMOTD: loadingMOTD, serverID: serverID}
+	r.retargetLocked(previous.serverID, serverID)
 
 	for _, listener := range r.routesListeners {
 		listener.OnRouteAdded(serverAddress, backend)
@@ -479,7 +570,9 @@ func (r *routesImpl) UpdateMapping(serverAddress string, backend string, scaling
 		"backend":       backend,
 	}).Info("Updated route mapping")
 	prev, hasPrevious := r.mappings[serverAddress]
-	r.mappings[serverAddress] = mapping{backend: backend, scalingTarget: scalingTarget, waker: waker, sleeper: sleeper, asleepMOTD: asleepMOTD, loadingMOTD: loadingMOTD}
+	serverID := serverIDOf(scalingTarget)
+	r.mappings[serverAddress] = mapping{backend: backend, scalingTarget: scalingTarget, waker: waker, sleeper: sleeper, asleepMOTD: asleepMOTD, loadingMOTD: loadingMOTD, serverID: serverID}
+	r.retargetLocked(prev.serverID, serverID)
 
 	for _, listener := range r.routesListeners {
 		listener.OnRouteRemoved(serverAddress)

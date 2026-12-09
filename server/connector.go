@@ -149,6 +149,7 @@ type Connector struct {
 	loadingMOTD                string
 	backendDialTimeout         time.Duration
 	connRateLimiter            *connRateLimiter
+	bot                        *botJoin // nil: bot-join protection off
 }
 
 func (c *Connector) UseConnectionNotifier(notifier ConnectionNotifier) {
@@ -648,6 +649,19 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 		c.cleanupBackendConnection(clientAddr, serverAddress, playerInfo, backendHostPort, scalingTarget, cleanupMetrics, cleanupCheckScaleDown)
 	}()
 
+	// bot-join protection (uniz fork): count the join attempt and, under an
+	// attack, challenge it before any probe, dial or wake. Status pings skip it.
+	var botID, botSrc string
+	var botSrcOK bool
+	if c.bot != nil && isJoinIntent(nextState) {
+		if botID, _ = c.routes.GetBotGuardInfo(resolvedHost); botID != "" {
+			botSrc, botSrcOK = c.botSource(frontendConn, clientAddr)
+			if !c.bot.admit(c.ctx, frontendConn, botID, botSrc, botSrcOK) {
+				return
+			}
+		}
+	}
+
 	if waker != nil && nextState > mcproto.StateStatus {
 		// wake-ux (uniz fork): probe the backend to distinguish awake vs asleep.
 		// The kick MUST fire only when the dial genuinely fails (asleep) — gating
@@ -958,7 +972,13 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 		return
 	}
 
+	if botID == "" || !botSrcOK {
+		c.pumpConnections(frontendConn, backendConn, playerInfo)
+		return
+	}
+	began := c.bot.now()
 	c.pumpConnections(frontendConn, backendConn, playerInfo)
+	c.bot.mint(c.ctx, c.routes, resolvedHost, botID, botSrc, began)
 }
 
 func (c *Connector) pumpConnections(frontendConn, backendConn net.Conn, playerInfo *PlayerInfo) {
