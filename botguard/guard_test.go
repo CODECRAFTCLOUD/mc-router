@@ -40,7 +40,7 @@ type guardFixture struct {
 
 func newGuardOn(t *testing.T, mr *miniredis.Miniredis, node string, at time.Time, nethernet bool) *guardFixture {
 	t.Helper()
-	st, err := NewStore(newTestClient(t, mr.Addr()))
+	st, err := newLogicStore(t, mr.Addr())
 	require.NoError(t, err)
 	reg := prometheus.NewRegistry()
 	prefix, router := "mc_router", "mc-router"
@@ -410,7 +410,7 @@ func TestGuardAttemptAfterForgetIsIgnoredUntilTrack(t *testing.T) {
 
 func TestGuardNewRefusesEmptyNode(t *testing.T) {
 	mr := miniredis.RunT(t)
-	st, err := NewStore(newTestClient(t, mr.Addr()))
+	st, err := newLogicStore(t, mr.Addr())
 	require.NoError(t, err)
 	assert.Panics(t, func() {
 		New(Config{Router: "mc-router", Defaults: stage1}, st, NewMetrics(prometheus.NewRegistry(), "mc_router", false))

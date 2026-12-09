@@ -59,7 +59,7 @@ func TestRejoinPassLastsTenMinutes(t *testing.T) {
 
 func TestRejoinHitInStoreFromOtherReplica(t *testing.T) {
 	a, mr, _ := newTestStore(t)
-	b, err := NewStore(newTestClient(t, mr.Addr()))
+	b, err := newLogicStore(t, mr.Addr())
 	require.NoError(t, err)
 	assert.False(t, rejoinAt(t, a, t0), "replica A kicks")
 	assert.True(t, rejoinAt(t, b, t0.Add(5*time.Second)), "replica B sees A's state")
@@ -83,7 +83,7 @@ func TestRejoinStoreErrorFailsOpen(t *testing.T) {
 
 func TestRejoinPassFromOtherReplicaIsHonouredAndKept(t *testing.T) {
 	a, mr, _ := newTestStore(t)
-	b, err := NewStore(newTestClient(t, mr.Addr()))
+	b, err := newLogicStore(t, mr.Addr())
 	require.NoError(t, err)
 	assert.False(t, rejoinAt(t, a, t0), "A kicks")
 	assert.True(t, rejoinAt(t, b, t0.Add(9*time.Minute)), "B passes, valid until t0+19m")

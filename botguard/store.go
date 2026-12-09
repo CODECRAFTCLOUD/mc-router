@@ -30,8 +30,9 @@ const (
 // 20 ms budget; callers fail open on any error. Errors are counted in
 // state_store_errors_total once a Guard is built on the store with New.
 type Store struct {
-	c *redis.Client
-	m *Metrics // set by New
+	c       *redis.Client
+	m       *Metrics      // set by New
+	timeout time.Duration // per call: storeTimeout; package tests widen it for logic tests
 
 	mu      sync.Mutex
 	kg      map[string]time.Time   // positive known-good answers, valid until
@@ -50,7 +51,7 @@ func NewStore(c *redis.Client) (*Store, error) {
 	if !c.Options().ContextTimeoutEnabled {
 		return nil, errors.New("botguard: the redis client must set ContextTimeoutEnabled")
 	}
-	return &Store{c: c, kg: map[string]time.Time{}, rj: map[string]rejoinState{}}, nil
+	return &Store{c: c, timeout: storeTimeout, kg: map[string]time.Time{}, rj: map[string]rejoinState{}}, nil
 }
 
 // takeCalls returns and resets the calls answered and failed since the last take.
@@ -109,7 +110,7 @@ func (s *Store) KnownGood(ctx context.Context, source string) (known bool, err e
 	if ok && now.Before(until) {
 		return true, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	n, err := s.c.Exists(ctx, "kg:"+source).Result()
 	if err = s.done("known_good", err); err != nil || n == 0 {
@@ -125,7 +126,7 @@ func (s *Store) KnownGood(ctx context.Context, source string) (known bool, err e
 // MarkKnownGood records source as known-good, qualified by serverID, for 14
 // days (SET kg:<src> <id> EX 14d GET). added is true when the key was new.
 func (s *Store) MarkKnownGood(ctx context.Context, source, serverID string) (added bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	err = s.done("mark_known_good", s.c.SetArgs(ctx, "kg:"+source, serverID, redis.SetArgs{TTL: knownGoodTTL, Get: true}).Err())
 	if errors.Is(err, redis.Nil) { // no previous value
@@ -137,7 +138,7 @@ func (s *Store) MarkKnownGood(ctx context.Context, source, serverID string) (add
 // XUIDJoin counts one verified join of xuid on serverID in now's minute
 // (INCR xuid:<sid>:<xuid>:<unix minute>, EX 120) and returns the count so far.
 func (s *Store) XUIDJoin(ctx context.Context, serverID, xuid string, now time.Time) (count int64, err error) {
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	key := fmt.Sprintf("xuid:%s:%s:%d", serverID, xuid, now.Unix()/60)
 	var incr *redis.IntCmd
@@ -154,7 +155,7 @@ func (s *Store) XUIDJoin(ctx context.Context, serverID, xuid string, now time.Ti
 
 // mget reads keys in one call; a missing key is nil.
 func (s *Store) mget(ctx context.Context, op string, keys []string) ([]any, error) {
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	vs, err := s.c.MGet(ctx, keys...).Result()
 	return vs, s.done(op, err)
@@ -162,7 +163,7 @@ func (s *Store) mget(ctx context.Context, op string, keys []string) ([]any, erro
 
 // setAll writes every key with the same TTL in one pipeline.
 func (s *Store) setAll(ctx context.Context, op string, kv map[string][]byte, ttl time.Duration) error {
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	_, err := s.c.Pipelined(ctx, func(p redis.Pipeliner) error {
 		for k, v := range kv {
@@ -175,7 +176,7 @@ func (s *Store) setAll(ctx context.Context, op string, kv map[string][]byte, ttl
 
 // get reads one key; found is false when it is missing.
 func (s *Store) get(ctx context.Context, op, key string) (b []byte, found bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	b, err = s.c.Get(ctx, key).Bytes()
 	if err = s.done(op, err); errors.Is(err, redis.Nil) {

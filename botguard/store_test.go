@@ -24,11 +24,23 @@ func newTestClient(t *testing.T, addr string) *redis.Client {
 	return c
 }
 
+// newLogicStore is a store for tests of logic, not of the 20 ms budget: under
+// the gate's parallel load a healthy miniredis call can miss 20 ms, and every
+// timeout also discards its connection. TestStoreKnownGoodTimesOutFailsOpen
+// keeps the real budget.
+func newLogicStore(t *testing.T, addr string) (*Store, error) {
+	st, err := NewStore(newTestClient(t, addr))
+	if st != nil {
+		st.timeout = time.Second
+	}
+	return st, err
+}
+
 // newTestStore returns a store on a fresh miniredis, with metrics attached the
 // way New attaches them.
 func newTestStore(t *testing.T) (*Store, *miniredis.Miniredis, *Metrics) {
 	mr := miniredis.RunT(t)
-	st, err := NewStore(newTestClient(t, mr.Addr()))
+	st, err := newLogicStore(t, mr.Addr())
 	require.NoError(t, err)
 	m := NewMetrics(prometheus.NewRegistry(), "mc_router", false)
 	st.m = m
