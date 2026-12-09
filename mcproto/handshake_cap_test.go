@@ -1,0 +1,76 @@
+package mcproto
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// failingReader fails the test if anything reads from it.
+type failingReader struct{ t *testing.T }
+
+func (r failingReader) Read([]byte) (int, error) {
+	r.t.Error("payload was read after an over-cap handshake frame length")
+	return 0, errors.New("payload read")
+}
+
+func handshakeFrame(t *testing.T, serverAddress string) []byte {
+	var body bytes.Buffer
+	require.NoError(t, WriteVarInt(&body, int32(PacketIdHandshake)))
+	require.NoError(t, WriteVarInt(&body, 767))
+	require.NoError(t, WriteString(&body, serverAddress))
+	body.Write([]byte{0x63, 0xdd})
+	require.NoError(t, WriteVarInt(&body, int32(StateLogin)))
+
+	var framed bytes.Buffer
+	require.NoError(t, WriteVarInt(&framed, int32(body.Len())))
+	framed.Write(body.Bytes())
+	return framed.Bytes()
+}
+
+func TestReadPacketRefusesOverCapHandshakeFrameBeforePayload(t *testing.T) {
+	var header bytes.Buffer
+	require.NoError(t, WriteVarInt(&header, MaxHandshakeFrameLength+1))
+	reader := bufio.NewReaderSize(io.MultiReader(&header, failingReader{t}), 16)
+
+	_, err := ReadPacket(reader, nil, StateHandshaking)
+
+	assert.ErrorContains(t, err, "too large")
+}
+
+func TestReadPacketKeepsMaxFrameLengthAfterHandshake(t *testing.T) {
+	payload := append([]byte{0x00}, bytes.Repeat([]byte{0x01}, MaxHandshakeFrameLength)...) // packet ID + data
+	var wire bytes.Buffer
+	require.NoError(t, WriteVarInt(&wire, int32(len(payload))))
+	wire.Write(payload)
+
+	packet, err := ReadPacket(bufio.NewReader(&wire), nil, StateLogin)
+
+	require.NoError(t, err)
+	assert.Len(t, packet.Data, MaxHandshakeFrameLength)
+}
+
+func TestReadPacketAcceptsHandshakesUnderTheCap(t *testing.T) {
+	longHost := strings.Repeat("a", 240) + ".example.com"
+	cases := map[string]struct{ sent, want string }{
+		"plain":                    {"mc.example.com", "mc.example.com"},
+		"long host with FML3 mark": {longHost + "\x00FML3\x00", longHost},
+		"forwarding data ~12 KiB":  {"mc.example.com\x00" + strings.Repeat("p", 12*1024), "mc.example.com"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			packet, err := ReadPacket(bufio.NewReader(bytes.NewReader(handshakeFrame(t, tc.sent))), nil, StateHandshaking)
+			require.NoError(t, err)
+
+			handshake, err := DecodeHandshake(packet.Data)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, handshake.ServerAddress)
+		})
+	}
+}

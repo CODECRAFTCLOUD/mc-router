@@ -25,6 +25,11 @@ import (
 // to be 2^21 - 1
 const MaxFrameLength = 2097151
 
+// MaxHandshakeFrameLength caps the frame ReadPacket reads in StateHandshaking. A handshake is a protocol version,
+// a host and a port: well under 1 KiB plain, a few KiB with Forge markers or proxy forwarding data in the host
+// field. A frame declared above this is refused before any payload is read.
+const MaxHandshakeFrameLength = 16384
+
 // frameChunkSize is the step in which ReadFrame allocates payload memory as bytes arrive.
 const frameChunkSize = 4096
 
@@ -48,7 +53,11 @@ func ReadPacket(reader *bufio.Reader, addr net.Addr, state State) (*Packet, erro
 		}
 	}
 
-	frame, err := ReadFrame(reader, addr)
+	maxLength := MaxFrameLength
+	if state == StateHandshaking {
+		maxLength = MaxHandshakeFrameLength
+	}
+	frame, err := readFrame(reader, addr, maxLength)
 	if err != nil {
 		return nil, err
 	}
@@ -195,6 +204,10 @@ func ReadUTF16BEString(reader io.Reader, symbolLen uint16) (string, error) {
 }
 
 func ReadFrame(reader io.Reader, addr net.Addr) (*Frame, error) {
+	return readFrame(reader, addr, MaxFrameLength)
+}
+
+func readFrame(reader io.Reader, addr net.Addr, maxLength int) (*Frame, error) {
 	logrus.
 		WithField("client", addr).
 		Trace("Reading frame")
@@ -207,7 +220,7 @@ func ReadFrame(reader io.Reader, addr net.Addr) (*Frame, error) {
 		return nil, err
 	}
 
-	if frame.Length > MaxFrameLength {
+	if frame.Length > maxLength {
 		return nil, errors.Errorf("frame length %d too large", frame.Length)
 	}
 
