@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
-	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +24,9 @@ import (
 // MaxFrameLength is declared at https://minecraft.wiki/w/Java_Edition_protocol#Packet_format
 // to be 2^21 - 1
 const MaxFrameLength = 2097151
+
+// frameChunkSize is the step in which ReadFrame allocates payload memory as bytes arrive.
+const frameChunkSize = 4096
 
 // ReadPacket reads a packet from the given reader based on the provided connection state.
 // Returns a pointer to the Packet and an error if reading fails.
@@ -214,23 +216,27 @@ func ReadFrame(reader io.Reader, addr net.Addr) (*Frame, error) {
 		WithField("length", frame.Length).
 		Trace("Read frame length")
 
-	// The buffer grows with the bytes that arrive, never to the declared length up front: a peer that declares
-	// MaxFrameLength and trickles bytes until the read deadline must not pin 2 MiB per connection.
-	frame.Payload = make([]byte, 0, min(frame.Length, 4096))
-	for len(frame.Payload) < frame.Length {
-		if len(frame.Payload) == cap(frame.Payload) {
-			frame.Payload = slices.Grow(frame.Payload, len(frame.Payload))
+	// Read into 4 KiB chunks allocated as bytes arrive, never into the declared length up front: a peer that
+	// declares MaxFrameLength and trickles bytes until the read deadline must not pin 2 MiB per connection.
+	// Chunks, not a growing slice, so a stalled frame leaves no copies behind as garbage.
+	var chunks [][]byte
+	total := 0
+	for total < frame.Length {
+		if len(chunks) == 0 || len(chunks[len(chunks)-1]) == cap(chunks[len(chunks)-1]) {
+			chunks = append(chunks, make([]byte, 0, min(frame.Length-total, frameChunkSize)))
 		}
-		n, err := reader.Read(frame.Payload[len(frame.Payload):min(cap(frame.Payload), frame.Length)])
+		chunk := chunks[len(chunks)-1]
+		n, err := reader.Read(chunk[len(chunk):cap(chunk)])
 		if err != nil {
 			if err != io.EOF {
 				return nil, err
 			}
 		}
-		frame.Payload = frame.Payload[:len(frame.Payload)+n]
+		chunks[len(chunks)-1] = chunk[:len(chunk)+n]
+		total += n
 		logrus.
 			WithField("client", addr).
-			WithField("total", len(frame.Payload)).
+			WithField("total", total).
 			WithField("length", frame.Length).
 			Trace("Reading frame content")
 
@@ -243,6 +249,7 @@ func ReadFrame(reader io.Reader, addr net.Addr) (*Frame, error) {
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
+	frame.Payload = bytes.Join(chunks, nil)
 
 	logrus.
 		WithField("client", addr).
