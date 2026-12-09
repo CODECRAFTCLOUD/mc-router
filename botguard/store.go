@@ -32,7 +32,7 @@ const (
 type Store struct {
 	c       *redis.Client
 	m       *Metrics      // set by New
-	timeout time.Duration // per call: storeTimeout; package tests widen it for logic tests
+	timeout time.Duration // per call: storeTimeout unless SetTimeoutForTest
 
 	mu      sync.Mutex
 	kg      map[string]time.Time   // positive known-good answers, valid until
@@ -53,6 +53,11 @@ func NewStore(c *redis.Client) (*Store, error) {
 	}
 	return &Store{c: c, timeout: storeTimeout, kg: map[string]time.Time{}, rj: map[string]rejoinState{}}, nil
 }
+
+// SetTimeoutForTest replaces the 20 ms per-call budget. Test-only: under a
+// loaded test run a healthy miniredis call can miss 20 ms, so tests of logic
+// (not of the budget) widen it. Call it before the store is used.
+func (s *Store) SetTimeoutForTest(d time.Duration) { s.timeout = d }
 
 // takeCalls returns and resets the calls answered and failed since the last take.
 func (s *Store) takeCalls() (answered, failed int64) {

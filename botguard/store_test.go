@@ -31,7 +31,7 @@ func newTestClient(t *testing.T, addr string) *redis.Client {
 func newLogicStore(t *testing.T, addr string) (*Store, error) {
 	st, err := NewStore(newTestClient(t, addr))
 	if st != nil {
-		st.timeout = time.Second
+		st.SetTimeoutForTest(time.Second)
 	}
 	return st, err
 }
@@ -171,4 +171,19 @@ func TestStoreXUIDJoinCountsPerMinute(t *testing.T) {
 	n, err = st.XUIDJoin(t.Context(), "srv-2", "2535400000000001", now)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), n, "per server")
+}
+
+func TestStoreSetTimeoutForTestWidensTheBudget(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	c := redis.NewClient(&redis.Options{Addr: ln.Addr().String(), ContextTimeoutEnabled: true})
+	t.Cleanup(func() { _ = c.Close() })
+	st, err := NewStore(c)
+	require.NoError(t, err)
+	st.SetTimeoutForTest(100 * time.Millisecond)
+	start := time.Now()
+	_, err = st.KnownGood(t.Context(), "1.2.3.4") // the listener never answers
+	assert.Error(t, err)
+	assert.GreaterOrEqual(t, time.Since(start), 90*time.Millisecond, "waited for the widened budget, not 20 ms")
 }
