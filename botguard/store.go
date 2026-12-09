@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -99,8 +98,12 @@ func (s *Store) sweepLocked(now time.Time) {
 			delete(s.rj, k)
 		}
 	}
-	if len(s.rj) <= s.rjPeak/2 { // rebuild, so a flood's buckets are freed
-		s.rj = maps.Clone(s.rj)
+	if len(s.rj) <= s.rjPeak/2 { // rebuild, so a flood's buckets are freed (maps.Clone keeps the capacity)
+		rj := make(map[string]rejoinState, len(s.rj))
+		for k, v := range s.rj {
+			rj[k] = v
+		}
+		s.rj = rj
 		s.rjPeak = len(s.rj)
 	}
 }

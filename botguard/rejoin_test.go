@@ -1,6 +1,7 @@
 package botguard
 
 import (
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -127,4 +128,30 @@ func TestStoreRejoinCachePrunesAndShrinks(t *testing.T) {
 	st.writes.Wait()
 	assert.Len(t, st.rj, 1, "expired entries pruned")
 	assert.Equal(t, 1, st.rjPeak, "the map was rebuilt once it shrank by half")
+}
+
+// Review finding F2: maps.Clone keeps the source map's capacity, so a rebuild
+// with it would hold on to every bucket a flood grew.
+func TestStoreRejoinRebuildFreesTheFloodsBuckets(t *testing.T) {
+	st, _, _ := newTestStore(t)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	expired := rejoinState{First: t0.UnixMilli() - rejoinWindow.Milliseconds() - 1}
+	st.mu.Lock()
+	for i := range 130_000 {
+		st.rj["rj:"+rjSrv+":"+strconv.Itoa(i)] = expired
+	}
+	st.rj["kept"] = rejoinState{First: t0.UnixMilli(), Last: t0.UnixMilli()}
+	st.rjPeak = len(st.rj)
+	st.sweepLocked(t0)
+	st.mu.Unlock()
+	require.Len(t, st.rj, 1)
+
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	grew := int64(after.HeapInuse) - int64(before.HeapInuse)
+	assert.Less(t, grew, int64(1<<20), "the rebuilt map holds %d bytes more heap than before the flood", grew)
+	runtime.KeepAlive(st) // the store, and its map, stay live through the measurement
 }
