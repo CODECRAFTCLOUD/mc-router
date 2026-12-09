@@ -1,0 +1,175 @@
+package botguard
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+	"github.com/sirupsen/logrus"
+)
+
+const (
+	storeTimeout      = 20 * time.Millisecond
+	knownGoodCacheTTL = 60 * time.Second
+	knownGoodTTL      = 14 * 24 * time.Hour
+	xuidKeyTTL        = 2 * time.Minute
+	rejoinWait        = 5 * time.Second
+	rejoinWindow      = 10 * time.Minute
+	rejoinPass        = 10 * time.Minute
+	stateTTL          = 24 * time.Hour
+	errorLogEvery     = time.Minute
+	cacheSweepEvery   = time.Minute
+)
+
+// Store is the router state store (a dedicated Dragonfly). Every call has a
+// 20 ms budget; callers fail open on any error. Errors are counted in
+// state_store_errors_total once a Guard is built on the store with New.
+type Store struct {
+	c *redis.Client
+	m *Metrics // set by New
+
+	mu      sync.Mutex
+	kg      map[string]time.Time   // positive known-good answers, valid until
+	rj      map[string]rejoinState // local rejoin states, write-through to the store
+	sweptAt time.Time
+
+	down     atomic.Bool  // the last call failed
+	loggedAt atomic.Int64 // unix nanos of the last error log line
+}
+
+// NewStore refuses a client without ContextTimeoutEnabled: without it go-redis
+// ignores the per-call deadline and a slow store would stall joins.
+func NewStore(c *redis.Client) (*Store, error) {
+	if !c.Options().ContextTimeoutEnabled {
+		return nil, errors.New("botguard: the redis client must set ContextTimeoutEnabled")
+	}
+	return &Store{c: c, kg: map[string]time.Time{}, rj: map[string]rejoinState{}}, nil
+}
+
+func (s *Store) isDown() bool { return s.down.Load() }
+
+// done records a call's outcome: redis.Nil is an answer, anything else counts
+// as an error, is logged at most once a minute, and marks the store down.
+func (s *Store) done(op string, err error) error {
+	if err == nil || errors.Is(err, redis.Nil) {
+		s.down.Store(false)
+		return err
+	}
+	s.down.Store(true)
+	if s.m != nil {
+		s.m.storeErrors.WithLabelValues(op).Inc()
+	}
+	now := time.Now().UnixNano()
+	if last := s.loggedAt.Load(); now-last >= int64(errorLogEvery) && s.loggedAt.CompareAndSwap(last, now) {
+		logrus.WithError(err).WithField("op", op).Warn("botguard: router state store unavailable; failing open")
+	}
+	return err
+}
+
+// sweepLocked drops expired local cache entries, at most once a minute.
+func (s *Store) sweepLocked(now time.Time) {
+	if now.Sub(s.sweptAt) < cacheSweepEvery {
+		return
+	}
+	s.sweptAt = now
+	for k, until := range s.kg {
+		if !now.Before(until) {
+			delete(s.kg, k)
+		}
+	}
+	ms := now.UnixMilli()
+	for k, st := range s.rj {
+		if st.PassUntil <= ms && ms-st.First > rejoinWindow.Milliseconds() {
+			delete(s.rj, k)
+		}
+	}
+}
+
+// KnownGood reports whether source is known-good. On an error the caller
+// treats the source as unknown and never refuses because of it.
+func (s *Store) KnownGood(ctx context.Context, source string) (known bool, err error) {
+	now := time.Now()
+	s.mu.Lock()
+	until, ok := s.kg[source]
+	s.mu.Unlock()
+	if ok && now.Before(until) {
+		return true, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	n, err := s.c.Exists(ctx, "kg:"+source).Result()
+	if err = s.done("known_good", err); err != nil || n == 0 {
+		return false, err
+	}
+	s.mu.Lock()
+	s.sweepLocked(now)
+	s.kg[source] = now.Add(knownGoodCacheTTL)
+	s.mu.Unlock()
+	return true, nil
+}
+
+// MarkKnownGood records source as known-good, qualified by serverID, for 14
+// days (SET kg:<src> <id> EX 14d GET). added is true when the key was new.
+func (s *Store) MarkKnownGood(ctx context.Context, source, serverID string) (added bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	err = s.done("mark_known_good", s.c.SetArgs(ctx, "kg:"+source, serverID, redis.SetArgs{TTL: knownGoodTTL, Get: true}).Err())
+	if errors.Is(err, redis.Nil) { // no previous value
+		return true, nil
+	}
+	return false, err
+}
+
+// XUIDJoin counts one verified join of xuid on serverID in now's minute
+// (INCR xuid:<sid>:<xuid>:<unix minute>, EX 120) and returns the count so far.
+func (s *Store) XUIDJoin(ctx context.Context, serverID, xuid string, now time.Time) (count int64, err error) {
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	key := fmt.Sprintf("xuid:%s:%s:%d", serverID, xuid, now.Unix()/60)
+	var incr *redis.IntCmd
+	_, err = s.c.Pipelined(ctx, func(p redis.Pipeliner) error {
+		incr = p.Incr(ctx, key)
+		p.Expire(ctx, key, xuidKeyTTL)
+		return nil
+	})
+	if err = s.done("xuid", err); err != nil {
+		return 0, err
+	}
+	return incr.Val(), nil
+}
+
+// mget reads keys in one call; a missing key is nil.
+func (s *Store) mget(ctx context.Context, op string, keys []string) ([]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	vs, err := s.c.MGet(ctx, keys...).Result()
+	return vs, s.done(op, err)
+}
+
+// setAll writes every key with the same TTL in one pipeline.
+func (s *Store) setAll(ctx context.Context, op string, kv map[string][]byte, ttl time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	_, err := s.c.Pipelined(ctx, func(p redis.Pipeliner) error {
+		for k, v := range kv {
+			p.Set(ctx, k, v, ttl)
+		}
+		return nil
+	})
+	return s.done(op, err)
+}
+
+// get reads one key; found is false when it is missing.
+func (s *Store) get(ctx context.Context, op, key string) (b []byte, found bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	b, err = s.c.Get(ctx, key).Bytes()
+	if err = s.done(op, err); errors.Is(err, redis.Nil) {
+		return nil, false, nil
+	}
+	return b, err == nil, err
+}
