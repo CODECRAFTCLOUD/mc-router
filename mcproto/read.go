@@ -25,10 +25,11 @@ import (
 // to be 2^21 - 1
 const MaxFrameLength = 2097151
 
-// MaxHandshakeFrameLength caps the frame ReadPacket reads in StateHandshaking. A handshake is a protocol version,
-// a host and a port: well under 1 KiB plain, a few KiB with Forge markers or proxy forwarding data in the host
-// field. A frame declared above this is refused before any payload is read.
-const MaxHandshakeFrameLength = 16384
+// MaxPacketFrameLength caps every frame ReadPacket reads. The router reads only the handshake, the status
+// request and ping, and the Login Start before it proxies: a handshake is well under 1 KiB plain and a few KiB
+// with Forge markers or proxy forwarding data in the host field, and a 1.19 Login Start with player key data is
+// under 1 KiB. A frame declared above this is refused before any payload is read.
+const MaxPacketFrameLength = 16384
 
 // frameChunkSize is the step in which ReadFrame allocates payload memory as bytes arrive.
 const frameChunkSize = 4096
@@ -53,11 +54,7 @@ func ReadPacket(reader *bufio.Reader, addr net.Addr, state State) (*Packet, erro
 		}
 	}
 
-	maxLength := MaxFrameLength
-	if state == StateHandshaking {
-		maxLength = MaxHandshakeFrameLength
-	}
-	frame, err := readFrame(reader, addr, maxLength)
+	frame, err := readFrame(reader, addr, MaxPacketFrameLength)
 	if err != nil {
 		return nil, err
 	}

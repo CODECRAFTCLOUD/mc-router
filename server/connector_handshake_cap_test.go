@@ -27,7 +27,7 @@ func TestConnectorClosesOverCapHandshakeFrameAtOnce(t *testing.T) {
 	defer clientConn.Close()
 
 	// Declare one byte over the handshake cap and send no payload.
-	require.NoError(t, mcproto.WriteVarInt(clientConn, mcproto.MaxHandshakeFrameLength+1))
+	require.NoError(t, mcproto.WriteVarInt(clientConn, mcproto.MaxPacketFrameLength+1))
 
 	// Well inside the 5 s handshake deadline: the router must close now, not wait for a payload.
 	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))

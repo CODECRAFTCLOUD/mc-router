@@ -16,7 +16,7 @@ import (
 type failingReader struct{ t *testing.T }
 
 func (r failingReader) Read([]byte) (int, error) {
-	r.t.Error("payload was read after an over-cap handshake frame length")
+	r.t.Error("payload was read after an over-cap frame length")
 	return 0, errors.New("payload read")
 }
 
@@ -36,7 +36,7 @@ func handshakeFrame(t *testing.T, serverAddress string) []byte {
 
 func TestReadPacketRefusesOverCapHandshakeFrameBeforePayload(t *testing.T) {
 	var header bytes.Buffer
-	require.NoError(t, WriteVarInt(&header, MaxHandshakeFrameLength+1))
+	require.NoError(t, WriteVarInt(&header, MaxPacketFrameLength+1))
 	reader := bufio.NewReaderSize(io.MultiReader(&header, failingReader{t}), 16)
 
 	_, err := ReadPacket(reader, nil, StateHandshaking)
@@ -44,16 +44,42 @@ func TestReadPacketRefusesOverCapHandshakeFrameBeforePayload(t *testing.T) {
 	assert.ErrorContains(t, err, "too large")
 }
 
-func TestReadPacketKeepsMaxFrameLengthAfterHandshake(t *testing.T) {
-	payload := append([]byte{0x00}, bytes.Repeat([]byte{0x01}, MaxHandshakeFrameLength)...) // packet ID + data
+func TestReadPacketCapsEveryStateBeforePayload(t *testing.T) {
+	for _, state := range []State{StateHandshaking, StateStatus, StateLogin} {
+		var header bytes.Buffer
+		require.NoError(t, WriteVarInt(&header, MaxPacketFrameLength+1))
+		reader := bufio.NewReaderSize(io.MultiReader(&header, failingReader{t}), 16)
+
+		_, err := ReadPacket(reader, nil, state)
+
+		assert.ErrorContains(t, err, "too large", "state %d", state)
+	}
+}
+
+func TestReadPacketAcceptsSignedLoginStart(t *testing.T) {
+	// 1.19.2 Login Start with player key data at real size: an X.509 RSA-2048 public key (294 bytes) and
+	// Mojang's RSA-4096 signature (512 bytes).
+	var body bytes.Buffer
+	require.NoError(t, WriteVarInt(&body, 0x00))
+	require.NoError(t, WriteString(&body, "Notch"))
+	body.WriteByte(1)           // has signature data
+	body.Write(make([]byte, 8)) // expiry
+	require.NoError(t, WriteVarInt(&body, 294))
+	body.Write(bytes.Repeat([]byte{0xAB}, 294))
+	require.NoError(t, WriteVarInt(&body, 512))
+	body.Write(bytes.Repeat([]byte{0xCD}, 512))
+	body.WriteByte(1) // has UUID
+	body.Write(bytes.Repeat([]byte{0x11}, 16))
 	var wire bytes.Buffer
-	require.NoError(t, WriteVarInt(&wire, int32(len(payload))))
-	wire.Write(payload)
+	require.NoError(t, WriteVarInt(&wire, int32(body.Len())))
+	wire.Write(body.Bytes())
 
 	packet, err := ReadPacket(bufio.NewReader(&wire), nil, StateLogin)
-
 	require.NoError(t, err)
-	assert.Len(t, packet.Data, MaxHandshakeFrameLength)
+
+	loginStart, err := DecodeLoginStart(ProtocolVersion1_19_2, packet.Data)
+	require.NoError(t, err)
+	assert.Equal(t, "Notch", loginStart.Name)
 }
 
 func TestReadPacketAcceptsHandshakesUnderTheCap(t *testing.T) {
