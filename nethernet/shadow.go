@@ -27,11 +27,12 @@ type BotJoin struct {
 	Guard   *botguard.Guard
 	Store   *botguard.Store
 	Metrics *botguard.Metrics
+	routes  *RouteTable // read at mint time: whether the server mints now
 	shadow  chan func(context.Context)
 }
 
-func NewBotJoin(g *botguard.Guard, st *botguard.Store, m *botguard.Metrics) *BotJoin {
-	return &BotJoin{Guard: g, Store: st, Metrics: m, shadow: make(chan func(context.Context), shadowQueue)}
+func NewBotJoin(g *botguard.Guard, st *botguard.Store, m *botguard.Metrics, routes *RouteTable) *BotJoin {
+	return &BotJoin{Guard: g, Store: st, Metrics: m, routes: routes, shadow: make(chan func(context.Context), shadowQueue)}
 }
 
 // Run runs the detector and the shadow pool's workers until ctx is done.
@@ -76,10 +77,11 @@ func shadowResult(err error) string {
 }
 
 // mint records a session's source as known-good when the session was bound,
-// stayed open at least knownGoodSession on a server that mints, and its source
-// may be known-good. The store write runs off the caller's lock.
+// stayed open at least knownGoodSession, its server mints now (its current
+// route, so a revoke during the session stops the mint) and its source may be
+// known-good. The store write runs off the caller's lock.
 func (b *BotJoin) mint(s Session, bound bool, open time.Duration) {
-	if b == nil || !bound || !s.Mint || s.ServerID == "" || open < knownGoodSession {
+	if b == nil || !bound || s.ServerID == "" || open < knownGoodSession || !b.routes.mints(s.ServerID) {
 		return
 	}
 	src, ok := botguard.Source(s.SignalIP, s.SignalIPTrusted)
@@ -118,6 +120,11 @@ func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend) (checked
 		}
 		bot.Guard.Attempt(id, key, known)
 	}
+	// shortcut: the attack state is per replica and the legacy -nn-legacy
+	// Services (externalTrafficPolicy Cluster) spread legacy joins over every
+	// router pod, so a legacy join landing on a pod other than the active one
+	// sees no attack and skips this check (review I1(b), accepted limit); share
+	// the attack flag across replicas if legacy traffic matters in stage 2.
 	if !bot.Guard.Settings().BedrockMitigation || !bot.Guard.UnderAttack(id) {
 		return false, true
 	}
@@ -138,7 +145,7 @@ func (j *join) verifyUnderAttack(ctx context.Context, offer []byte, id string) b
 	}
 	switch {
 	case errors.Is(err, ErrNoSigningKeys): // Ruling 6: fail open, alerted on
-		bot.Metrics.VerifyUnavailable.Inc()
+		j.unverified = true // counted by serve once the join is really let through
 		return true
 	case err != nil:
 		logrus.WithError(err).WithField("serverId", id).Debug("nethernet: join refused under a bot attack")

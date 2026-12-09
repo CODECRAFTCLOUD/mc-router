@@ -76,6 +76,26 @@ func (t *RouteTable) forgetIfLastLocked(id string) {
 	t.tracker.Forget(id)
 }
 
+// mints reports whether serverID has a route now and every route naming it
+// carries Mint. A nil table never mints.
+func (t *RouteTable) mints(serverID string) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	found := false
+	for _, e := range t.entries {
+		if e.backend.ServerID == serverID {
+			if !e.backend.Mint {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
 // normalizeHost lowercases, strips a ":port" and a trailing ".".
 func normalizeHost(host string) string {
 	host = strings.TrimSpace(host)

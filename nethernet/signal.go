@@ -165,6 +165,8 @@ type join struct {
 	src       netip.Addr
 	trusted   bool   // src is the player's own address (Ruling R36)
 	transport string // "tls" or "http", the metric label (spec §6.9); "" until the first byte is read
+	// unverified: under a bot attack, let through without signing keys (Ruling 6)
+	unverified bool
 }
 
 // ServeConn handles one connection accepted on localPort and closes it: one
@@ -409,8 +411,13 @@ func (j *join) serve(ctx context.Context) {
 			return
 		}
 		checked = true // the wake path verified the player
+	} else if j.unverified {
+		s.o.Bot.Metrics.VerifyUnavailable.Inc() // only awake joins pass unverified: the wake path refuses them
 	}
-	j.answer(ctx, req, body, !checked && s.o.Bot != nil && s.o.Identity != nil)
+	// Legacy joins are never shadowed: they reach any router pod while their UDP
+	// binds on the active one, so their bound label would be wrong (review I1(a)).
+	shadow := !checked && s.o.Bot != nil && s.o.Identity != nil && j.localPort == s.o.SignalPort
+	j.answer(ctx, req, body, shadow)
 }
 
 func (s *SignalServer) route(host string, localPort int) (Backend, bool) {
@@ -662,7 +669,7 @@ func (j *join) answer(ctx context.Context, req *http.Request, offer []byte, shad
 	}
 	pair := ans.IceUfrag + ":" + off.IceUfrag
 	err = s.o.Relay.Register(ctx, pair, Session{
-		ServerID: b.ServerID, Target: target, IcePwd: ans.IcePwd, SignalIP: j.src, SignalIPTrusted: j.trusted, Mint: b.Mint,
+		ServerID: b.ServerID, Target: target, IcePwd: ans.IcePwd, SignalIP: j.src, SignalIPTrusted: j.trusted,
 	})
 	if errors.Is(err, ErrSessionCap) {
 		j.reply(http.StatusServiceUnavailable, nil, nil, "session_cap")

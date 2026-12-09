@@ -41,7 +41,8 @@ func newBotFixture(t *testing.T, mitigation bool) *botFixture {
 	m := botguard.NewMetrics(reg, "nethernet", true)
 	g := botguard.New(botguard.Config{Router: "nethernet", Node: "node-a",
 		Defaults: botguard.Settings{K: 6, Floor: 5, BedrockMitigation: mitigation}}, st, m)
-	bot := NewBotJoin(g, st, m)
+	bot := NewBotJoin(g, st, m, f.routes)
+	f.routes.SetTracker(g) // as main wires it
 
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
@@ -60,6 +61,12 @@ func (f *botFixture) run(t *testing.T) {
 	done := make(chan struct{})
 	go func() { f.bot.Run(ctx); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
+}
+
+// mint republishes the awake route with its Mint annotation on or off.
+func (f *botFixture) mint(on bool) {
+	f.routes.Upsert(sigSvc, []string{sigHost}, Backend{ServerID: sigServer, Addr: f.backend.addr,
+		PodIPs: []netip.Addr{netip.MustParseAddr(sigPodIP)}, LegacyPort: sigLegacy, AsleepMOTD: sigMOTD, Mint: on})
 }
 
 func (f *botFixture) attempts(source, entrance string) float64 {
@@ -135,6 +142,14 @@ func TestBotJoinBedrockNoKeysLetsThrough(t *testing.T) {
 	require.NotNil(t, resp)
 	assert.Equal(t, http.StatusOK, resp.StatusCode, "Ruling 6: fail open without keys")
 	assert.Equal(t, 1.0, testutil.ToFloat64(f.bot.Metrics.VerifyUnavailable))
+
+	// An asleep server's join still needs the wake path's Verify, which refuses
+	// it: it was not let through, so it is not counted (review M1).
+	f.asleep()
+	resp, _ = sigDo(t, addr, sigReq{body: f.validOffer(t)})
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.bot.Metrics.VerifyUnavailable))
 }
 
 func TestBotJoinBedrockMitigationOffNoVerify(t *testing.T) {
@@ -195,6 +210,7 @@ func TestBotJoinPrivateSourceNeverKnownGood(t *testing.T) {
 	f := newBotFixture(t, false)
 	f.mr.Set("kg:127.0.0.1", "x")
 	f.mr.Set("kg:10.1.2.3", "x")
+	f.mint(true)
 	f.backend.uniqueAnswers(t) // one session per join
 	addr := f.serve(t, 19132)
 	resp, _ := sigDo(t, addr, sigReq{body: f.validOffer(t)}) // a direct loopback client
@@ -212,7 +228,6 @@ func TestBotJoinPrivateSourceNeverKnownGood(t *testing.T) {
 	require.Len(t, f.relay.byPair, 2)
 	for _, rs := range f.relay.byPair {
 		assert.True(t, rs.s.SignalIP.IsLoopback() || rs.s.SignalIP.IsPrivate(), rs.s.SignalIP)
-		rs.s.Mint = true
 		rs.created = rs.created.Add(-11 * time.Minute)
 		up, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(netip.MustParseAddrPort(sigTarget)))
 		require.NoError(t, err)
@@ -268,4 +283,62 @@ func TestShadowSkipsTheWakePath(t *testing.T) {
 	f.relay.mu.Unlock()
 	require.NotNil(t, rs)
 	assert.Empty(t, rs.shadow, "a woken join was verified on its way in")
+}
+
+// Review I1(a): legacy joins are never shadowed; host joins are.
+func TestShadowSkipsLegacyJoins(t *testing.T) {
+	f := newBotFixture(t, false) // not run: submitted jobs stay queued
+	legacy := f.serve(t, sigLegacy)
+	resp, _ := sigDo(t, legacy, sigReq{host: "82.26.104.95:30042", body: f.validOffer(t)})
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Empty(t, f.bot.shadow, "a legacy join submits nothing to the pool")
+
+	resp, _ = sigDo(t, f.serve(t, 19132), sigReq{body: f.validOffer(t)})
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Len(t, f.bot.shadow, 1, "a host join is shadowed")
+}
+
+// Review M5: an IPv6 player is looked up and minted under its /64.
+func TestBotJoinIPv6SourceUsesItsSlash64(t *testing.T) {
+	f := newBotFixture(t, false)
+	f.opts.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
+	f.mint(true)
+	addr := f.serve(t, 19132)
+	resp, _ := sigDo(t, addr, sigReq{body: f.validOffer(t), proxySrc: "2001:db8:1:2::7"})
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, 1.0, f.attempts("unknown", "host"))
+
+	f.relay.mu.Lock()
+	rs := f.relay.byPair["2c69:QXyz"]
+	require.NotNil(t, rs)
+	rs.created = rs.created.Add(-11 * time.Minute)
+	up, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(netip.MustParseAddrPort(sigTarget)))
+	require.NoError(t, err)
+	rs.upstream = up // as if bound
+	f.relay.mu.Unlock()
+	f.relay.closeAll()
+	require.Eventually(t, func() bool { return f.mr.Exists("kg:2001:db8:1:2::/64") }, 2*time.Second, 10*time.Millisecond,
+		"minted under the /64 key")
+
+	resp, _ = sigDo(t, addr, sigReq{body: f.validOffer(t), proxySrc: "2001:db8:1:2::99"})
+	require.NotNil(t, resp)
+	assert.Equal(t, 1.0, f.attempts("known", "host"), "another address in the /64 is known")
+}
+
+// Review M6: a server whose last route went and came back is counted again.
+func TestBotJoinCountsAgainAfterRouteReturns(t *testing.T) {
+	f := newBotFixture(t, false)
+	f.routes.Remove(sigSvc) // the server stops: its last route goes
+	f.bot.Guard.Attempt(sigServer, "203.0.113.9", false)
+	assert.Equal(t, 0.0, f.attempts("unknown", "host"), "a forgotten server is ignored")
+
+	f.awake() // it starts again
+	addr := f.serve(t, 19132)
+	resp, _ := sigDo(t, addr, sigReq{body: f.validOffer(t)})
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, 1.0, f.attempts("unknown", "host"))
 }

@@ -130,6 +130,9 @@ func (c *Config) validate() error {
 	if c.BotStoreAddr != "" && c.NodeName == "" {
 		return errors.New("--node-name is required with --bot-store-addr: each replica saves its detector state under its node name")
 	}
+	if c.BotK < 2 || c.BotK > 20 || c.BotFloor < 1 || c.BotFloor > 100 {
+		return fmt.Errorf("--bot-k must be 2-20 and --bot-floor 1-100, got %v and %d", c.BotK, c.BotFloor)
+	}
 	if c.WakeHold <= 0 || c.ProbeTimeout <= 0 {
 		return errors.New("--wake-hold and --probe-timeout must be > 0")
 	}
@@ -252,7 +255,8 @@ func run(cfg *Config) error {
 	} else {
 		logrus.Info("nethernet-router: no --redis-addr; sessions are in this replica's memory only")
 	}
-	bot, err := newBotJoin(cfg, reg)
+	routes := nethernet.NewRouteTable()
+	bot, err := newBotJoin(cfg, reg, routes)
 	if err != nil {
 		return err
 	}
@@ -293,7 +297,6 @@ func run(cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	routes := nethernet.NewRouteTable()
 	if bot != nil {
 		routes.SetTracker(bot.Guard)
 		go bot.Run(ctx)
@@ -354,7 +357,7 @@ func (c *Config) signalOptions() nethernet.SignalOptions {
 // newBotJoin builds bot-join protection on the router state store, or returns
 // nil when --bot-store-addr is empty: the feature is then off and every join
 // is handled as before it existed.
-func newBotJoin(cfg *Config, reg prometheus.Registerer) (*nethernet.BotJoin, error) {
+func newBotJoin(cfg *Config, reg prometheus.Registerer, routes *nethernet.RouteTable) (*nethernet.BotJoin, error) {
 	if cfg.BotStoreAddr == "" {
 		logrus.Info("nethernet-router: no --bot-store-addr; bot-join protection is off")
 		return nil, nil
@@ -370,7 +373,7 @@ func newBotJoin(cfg *Config, reg prometheus.Registerer) (*nethernet.BotJoin, err
 		BedrockMitigation: cfg.BotBedrockMitigation, K: cfg.BotK, Floor: cfg.BotFloor,
 	}}, st, m)
 	logrus.WithField("addr", cfg.BotStoreAddr).Info("nethernet-router: bot-join protection on")
-	return nethernet.NewBotJoin(g, st, m), nil
+	return nethernet.NewBotJoin(g, st, m, routes), nil
 }
 
 func legacyPorts(cfg *Config) []int {

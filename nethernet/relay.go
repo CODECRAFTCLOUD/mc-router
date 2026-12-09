@@ -633,10 +633,12 @@ func (r *Relay) dropLocked(pair string, rs *relaySession) {
 	delete(r.byPair, pair)
 	bound := rs.upstream != nil
 	if rs.shadow != "" {
-		// shortcut: a session bound on another replica counts bound="false" here,
-		// accepted because the NetherNet router runs one active replica (spec
-		// §Scope); publish the result with the session in the shared registry if
-		// a second replica ever goes active.
+		// shortcut: bound is only right when the session binds on the replica
+		// that signalled it. Shadowed joins are host-entrance joins, which reach
+		// only the active pod (.243, externalTrafficPolicy Local), where their UDP
+		// binds too; legacy joins reach every pod and are never shadowed. Publish
+		// the result with the session in the shared registry if host signalling
+		// ever spreads over replicas.
 		r.opt.Metrics.verifyShadow(rs.shadow, bound)
 	}
 	r.opt.Bot.mint(rs.s, bound, time.Since(rs.created))

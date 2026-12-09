@@ -235,8 +235,12 @@ func sigDo(t *testing.T, addr string, r sigReq) (*http.Response, string) {
 func sigDoOn(t *testing.T, c net.Conn, r sigReq) (*http.Response, string) {
 	t.Helper()
 	if r.proxySrc != "" {
+		dst := net.ParseIP("192.168.1.243")
+		if strings.Contains(r.proxySrc, ":") { // one address family per header
+			dst = net.ParseIP("2001:db8::243")
+		}
 		h := proxyproto.HeaderProxyFromAddrs(2, &net.TCPAddr{IP: net.ParseIP(r.proxySrc), Port: 51000},
-			&net.TCPAddr{IP: net.ParseIP("192.168.1.243"), Port: 19132})
+			&net.TCPAddr{IP: dst, Port: 19132})
 		if _, err := h.WriteTo(c); err != nil {
 			return nil, ""
 		}

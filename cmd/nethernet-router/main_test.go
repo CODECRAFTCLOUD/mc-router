@@ -278,7 +278,7 @@ func TestBotJoinOffWithoutStoreAddr(t *testing.T) {
 	c, err := parseConfig([]string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t"})
 	require.NoError(t, err)
 	reg := prometheus.NewRegistry()
-	bot, err := newBotJoin(c, reg)
+	bot, err := newBotJoin(c, reg, nil)
 	require.NoError(t, err)
 	assert.Nil(t, bot)
 	families, err := reg.Gather()
@@ -291,9 +291,26 @@ func TestBotJoinOnWithStoreAddr(t *testing.T) {
 		"--bot-store-addr", "127.0.0.1:1", "--node-name", "worker-1", "--bot-bedrock-mitigation"})
 	require.NoError(t, err)
 	reg := prometheus.NewRegistry()
-	bot, err := newBotJoin(c, reg)
+	bot, err := newBotJoin(c, reg, nil)
 	require.NoError(t, err)
 	require.NotNil(t, bot)
 	assert.True(t, bot.Guard.Settings().BedrockMitigation, "the CLI default holds until the settings key is read")
 	assert.NotNil(t, bot.Metrics.VerifyShadowDropped, "the NetherNet-only series are registered")
+}
+
+// Review M8: the CLI defaults obey the same ranges as the settings key.
+func TestConfigRejectsBotKAndFloorOutOfRange(t *testing.T) {
+	base := []string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t"}
+	for _, args := range [][]string{
+		{"--bot-k", "1.9"}, {"--bot-k", "20.1"}, {"--bot-floor", "0"}, {"--bot-floor", "101"},
+	} {
+		_, err := parseConfig(append(slices.Clone(base), args...))
+		assert.Error(t, err, args)
+	}
+	for _, args := range [][]string{
+		{"--bot-k", "2"}, {"--bot-k", "20"}, {"--bot-floor", "1"}, {"--bot-floor", "100"},
+	} {
+		_, err := parseConfig(append(slices.Clone(base), args...))
+		assert.NoError(t, err, args)
+	}
 }
