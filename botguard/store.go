@@ -14,6 +14,7 @@ import (
 
 const (
 	storeTimeout      = 20 * time.Millisecond
+	markTimeout       = 500 * time.Millisecond // MarkKnownGood: at session end, off the join path
 	knownGoodCacheTTL = 60 * time.Second
 	knownGoodTTL      = 14 * 24 * time.Hour
 	xuidKeyTTL        = 2 * time.Minute
@@ -26,7 +27,8 @@ const (
 )
 
 // Store is the router state store (a dedicated Dragonfly). Every call has a
-// 20 ms budget; callers fail open on any error. Errors are counted in
+// 20 ms budget (MarkKnownGood, which runs when a session ends, 500 ms); callers
+// fail open on any error. Errors are counted in
 // state_store_errors_total once a Guard is built on the store with New.
 type Store struct {
 	c       *redis.Client
@@ -134,7 +136,7 @@ func (s *Store) KnownGood(ctx context.Context, source string) (known bool, err e
 // MarkKnownGood records source as known-good, qualified by serverID, for 14
 // days (SET kg:<src> <id> EX 14d GET). added is true when the key was new.
 func (s *Store) MarkKnownGood(ctx context.Context, source, serverID string) (added bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	ctx, cancel := context.WithTimeout(ctx, max(s.timeout, markTimeout))
 	defer cancel()
 	err = s.done("mark_known_good", s.c.SetArgs(ctx, "kg:"+source, serverID, redis.SetArgs{TTL: knownGoodTTL, Get: true}).Err())
 	if errors.Is(err, redis.Nil) { // no previous value

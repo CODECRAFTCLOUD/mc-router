@@ -4,10 +4,12 @@ import (
 	"net"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	mrserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
@@ -186,4 +188,22 @@ func TestStoreSetTimeoutForTestWidensTheBudget(t *testing.T) {
 	_, err = st.KnownGood(t.Context(), "1.2.3.4") // the listener never answers
 	assert.Error(t, err)
 	assert.GreaterOrEqual(t, time.Since(start), 90*time.Millisecond, "waited for the widened budget, not 20 ms")
+}
+
+// MarkKnownGood runs when a session ends, off the join path: it gets 500 ms, not
+// the 20 ms lookup budget, so a slow store does not lose mints.
+func TestStoreMarkKnownGoodOutlastsTheLookupBudget(t *testing.T) {
+	mr := miniredis.RunT(t)
+	st, err := NewStore(newTestClient(t, mr.Addr())) // the real 20 ms budget
+	require.NoError(t, err)
+	mr.Server().SetPreHook(func(_ *mrserver.Peer, cmd string, _ ...string) bool {
+		if strings.EqualFold(cmd, "SET") {
+			time.Sleep(100 * time.Millisecond)
+		}
+		return false
+	})
+	added, err := st.MarkKnownGood(t.Context(), "1.2.3.4", "srv-1")
+	require.NoError(t, err)
+	assert.True(t, added)
+	assert.True(t, mr.Exists("kg:1.2.3.4"))
 }

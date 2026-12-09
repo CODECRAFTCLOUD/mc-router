@@ -17,6 +17,7 @@ import (
 	mrserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/itzg/mc-router/botguard"
 	"github.com/itzg/mc-router/mcproto"
+	"github.com/pires/go-proxyproto"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
@@ -33,6 +34,7 @@ const (
 	intentPing = mcproto.State(1)
 	intentJoin = mcproto.State(2)
 	intentXfer = mcproto.State(3)
+	intentOdd  = mcproto.State(4) // no such intent; DecodeHandshake accepts any varint
 )
 
 type botClock struct {
@@ -67,7 +69,8 @@ type botLab struct {
 	addr     string
 	backend  string
 	woke     chan struct{}
-	accepted atomic.Int32
+	accepted atomic.Int32 // connections that sent bytes (proxied sessions)
+	dialed   atomic.Int32 // every TCP connection, the wake path's probe included
 }
 
 // newBotLab runs a real PROXY-protocol listener in front of one routed server,
@@ -102,6 +105,7 @@ func newBotLab(t *testing.T, o botLabOpts) *botLab {
 				if err != nil {
 					return
 				}
+				l.dialed.Add(1)
 				go func() {
 					defer conn.Close()
 					// the wake path's probe dials and closes without a PROXY header
@@ -217,7 +221,7 @@ func TestBotJoinUnknownKickedThenAdmittedAfter5s(t *testing.T) {
 	l.guard.ForceAttackForTest(botID)
 
 	assertAttackKick(t, l.join(t, botSrc, intentJoin))
-	assert.Equal(t, int32(0), l.accepted.Load(), "nothing is dialled for a kicked attempt")
+	assert.Equal(t, int32(0), l.dialed.Load(), "nothing is dialled for a kicked attempt, not even the probe")
 	l.clk.advance(5 * time.Second)
 	assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin), "the retry 5 s later reaches the backend")
 	assert.Equal(t, 2.0, l.attempts("unknown"))
@@ -274,6 +278,56 @@ func TestBotJoinTransferIntentIsChallenged(t *testing.T) {
 
 	assertAttackKick(t, l.join(t, botSrc, intentXfer))
 	assert.Equal(t, 1.0, l.attempts("unknown"))
+}
+
+// Review I1: every handshake the wake branch would act on (NextState > 1) is
+// counted and challenged, not only 2 and 3.
+func TestBotJoinOddIntentToAsleepServerIsChallengedAndDoesNotWake(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: true, asleep: true})
+	l.guard.ForceAttackForTest(botID)
+
+	assertAttackKick(t, l.join(t, botSrc, intentOdd))
+	assertNotWoken(t, l)
+	assert.Equal(t, 1.0, l.attempts("unknown"))
+}
+
+// Review M1: an asleep server under attack with the store up. The unknown
+// source is kicked and nothing is woken; a retry 2 minutes later passes and wakes it.
+func TestBotJoinAsleepServerUnderAttack(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: true, asleep: true})
+	l.guard.ForceAttackForTest(botID)
+
+	assertAttackKick(t, l.join(t, botSrc, intentJoin))
+	assertNotWoken(t, l)
+
+	l.clk.advance(2 * time.Minute)
+	assert.Contains(t, l.join(t, botSrc, intentJoin), defaultWakeMessage)
+	select {
+	case <-l.woke:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the retry did not wake the server")
+	}
+}
+
+func assertNotWoken(t *testing.T, l *botLab) {
+	t.Helper()
+	select {
+	case <-l.woke:
+		t.Fatal("a kicked attempt woke the server")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// Review M5: a header with no source address leaves RemoteAddr on the proxy's
+// own address, so it must not count as trusted. go-proxyproto v0.15.0 never
+// decodes one from the wire (v2 refuses PROXY+UNSPEC, v1 UNKNOWN is LOCAL), so
+// the decision is checked on the header itself.
+func TestTrustedProxyHeaderNeedsASourceAddress(t *testing.T) {
+	src := &net.TCPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 40000}
+	assert.True(t, trustedProxyHeader(&proxyproto.Header{Command: proxyproto.PROXY, SourceAddr: src}))
+	assert.False(t, trustedProxyHeader(&proxyproto.Header{Command: proxyproto.PROXY}), "no source address")
+	assert.False(t, trustedProxyHeader(&proxyproto.Header{Command: proxyproto.LOCAL, SourceAddr: src}), "LOCAL")
+	assert.False(t, trustedProxyHeader(nil), "header ignored by the policy")
 }
 
 func TestBotJoinNoServerIDProxiesAsToday(t *testing.T) {
@@ -518,8 +572,35 @@ func TestNewServerBotStore(t *testing.T) {
 	})
 
 	t.Run("a store address without a node name is refused", func(t *testing.T) {
-		_, err := NewServer(t.Context(), &Config{BotStoreAddr: "127.0.0.1:6379"})
+		_, err := NewServer(t.Context(), &Config{BotStoreAddr: "127.0.0.1:6379", BotK: 6, BotFloor: 5})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "NODE_NAME")
 	})
+
+	t.Run("an out-of-range k is refused at startup", func(t *testing.T) {
+		_, err := NewServer(t.Context(), &Config{BotStoreAddr: "127.0.0.1:6379", NodeName: "n", BotK: 0.5, BotFloor: 5})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "--bot-k")
+	})
+}
+
+// Review M3: the API bounds the settings key at k 2-20 and floor 1-100; the
+// CLI defaults are held to the same ranges.
+func TestValidateBotConfigBounds(t *testing.T) {
+	for _, c := range []struct {
+		k     float64
+		floor int
+		ok    bool
+	}{
+		{2, 1, true}, {20, 100, true}, {6, 5, true},
+		{1.99, 5, false}, {20.01, 5, false},
+		{6, 0, false}, {6, 101, false},
+	} {
+		err := validateBotConfig(&Config{BotStoreAddr: "a:1", NodeName: "n", BotK: c.k, BotFloor: c.floor})
+		if c.ok {
+			assert.NoError(t, err, "k %v floor %d", c.k, c.floor)
+		} else {
+			assert.Error(t, err, "k %v floor %d", c.k, c.floor)
+		}
+	}
 }

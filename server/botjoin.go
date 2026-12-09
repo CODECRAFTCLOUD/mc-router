@@ -38,10 +38,10 @@ func (c *Connector) UseBotGuard(g *botguard.Guard, st *botguard.Store, m *botgua
 	c.bot = &botJoin{guard: g, store: st, m: m, now: time.Now}
 }
 
-// isJoinIntent is a handshake for login (2) or transfer (3; mcproto has no
-// constant for it).
+// isJoinIntent is every handshake past status: login (2), transfer (3) and any
+// other value DecodeHandshake accepts, which is the wake branch's own gate.
 func isJoinIntent(s mcproto.State) bool {
-	return s == mcproto.StateLogin || s == 3
+	return s > mcproto.StateStatus
 }
 
 // botSource returns the key a client is counted and challenged under, and
@@ -66,8 +66,14 @@ func (c *Connector) proxiedFromTrustedNet(conn net.Conn) bool {
 	if !ok || len(c.trustedProxyNets) == 0 {
 		return false
 	}
-	h := pc.ProxyHeader() // nil when the policy ignored the header
-	return h != nil && !h.Command.IsLocal()
+	return trustedProxyHeader(pc.ProxyHeader())
+}
+
+// trustedProxyHeader reports whether a header the listener kept (nil when the
+// policy ignored it) carries a client address; without one RemoteAddr is the
+// proxy's own.
+func trustedProxyHeader(h *proxyproto.Header) bool {
+	return h != nil && !h.Command.IsLocal() && h.SourceAddr != nil
 }
 
 // admit counts one join attempt and, while the server is under attack and the

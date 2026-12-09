@@ -64,8 +64,8 @@ func NewServer(ctx context.Context, config *Config) (*Server, error) {
 	var botStore *botguard.Store
 	var botMetrics *botguard.Metrics
 	if config.BotStoreAddr != "" {
-		if config.NodeName == "" {
-			return nil, fmt.Errorf("--bot-store-addr needs --node-name (NODE_NAME)")
+		if err := validateBotConfig(config); err != nil {
+			return nil, err
 		}
 		botStore, err = botguard.NewStore(redis.NewClient(&redis.Options{
 			Addr: config.BotStoreAddr, Password: config.BotStorePassword, ContextTimeoutEnabled: true}))
@@ -303,4 +303,19 @@ func (s *Server) Run() {
 		}
 	}
 
+}
+
+// validateBotConfig checks the bot-join flags when the protection is on.
+func validateBotConfig(config *Config) error {
+	if config.NodeName == "" {
+		return fmt.Errorf("--bot-store-addr needs --node-name (NODE_NAME)")
+	}
+	// the same ranges the API enforces on the settings key
+	if config.BotK < 2 || config.BotK > 20 {
+		return fmt.Errorf("--bot-k must be between 2 and 20, got %v", config.BotK)
+	}
+	if config.BotFloor < 1 || config.BotFloor > 100 {
+		return fmt.Errorf("--bot-floor must be between 1 and 100, got %d", config.BotFloor)
+	}
+	return nil
 }
