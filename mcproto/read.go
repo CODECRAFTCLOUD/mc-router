@@ -185,7 +185,7 @@ func ReadLegacyServerListPing(reader *bufio.Reader, addr net.Addr) (*Packet, err
 }
 
 func ReadUTF16BEString(reader io.Reader, symbolLen uint16) (string, error) {
-	bsUtf16be, err := readFullGrowing(reader, int(symbolLen*2))
+	bsUtf16be, err := readFullGrowing(reader, int(symbolLen)*2)
 	if err != nil {
 		return "", err
 	}

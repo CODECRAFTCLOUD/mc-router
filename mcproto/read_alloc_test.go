@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"runtime"
+	"strings"
 	"testing"
 	"testing/iotest"
 
@@ -75,4 +76,12 @@ func TestReadUTF16BEStringAllocatesOnlyWhatArrives(t *testing.T) {
 
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Less(t, allocated, uint64(maxAllocForTinyInput))
+}
+
+func TestReadUTF16BEStringReadsLengthsOver32767Symbols(t *testing.T) {
+	const symbols = 0x8000
+	str, err := ReadUTF16BEString(bytes.NewReader(bytes.Repeat([]byte{0x00, 0x41}, symbols)), symbols)
+
+	require.NoError(t, err)
+	assert.Equal(t, strings.Repeat("A", symbols), str)
 }
