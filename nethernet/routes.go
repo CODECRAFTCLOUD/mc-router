@@ -22,6 +22,14 @@ type Backend struct {
 	PodIPs     []netip.Addr
 	LegacyPort int
 	AsleepMOTD string
+	Mint       bool // its sessions may add known-good sources (AnnotationKnownGoodMint)
+}
+
+// Tracker learns which server ids have a route: Track when one is upserted,
+// Forget when the last route naming it goes. *botguard.Guard is one.
+type Tracker interface {
+	Track(serverID string)
+	Forget(serverID string)
 }
 
 type routeEntry struct {
@@ -41,10 +49,31 @@ type RouteTable struct {
 	entries map[string]routeEntry
 	hosts   map[string][]string // normalized host -> sorted claimant svcKeys
 	legacy  map[int][]string    // legacy port -> sorted claimant svcKeys
+	tracker Tracker             // nil: nobody is told
 }
 
 func NewRouteTable() *RouteTable {
 	return &RouteTable{entries: map[string]routeEntry{}, hosts: map[string][]string{}, legacy: map[int][]string{}}
+}
+
+// SetTracker sets the Tracker; call it before the first Upsert.
+func (t *RouteTable) SetTracker(tr Tracker) {
+	t.mu.Lock()
+	t.tracker = tr
+	t.mu.Unlock()
+}
+
+// forgetIfLastLocked tells the tracker id has no route left. Callers hold mu.
+func (t *RouteTable) forgetIfLastLocked(id string) {
+	if t.tracker == nil || id == "" {
+		return
+	}
+	for _, e := range t.entries {
+		if e.backend.ServerID == id {
+			return
+		}
+	}
+	t.tracker.Forget(id)
 }
 
 // normalizeHost lowercases, strips a ":port" and a trailing ".".
@@ -83,6 +112,12 @@ func (t *RouteTable) Upsert(svcKey string, hosts []string, b Backend) {
 		addClaim(t.legacy, "legacyPort", b.LegacyPort, svcKey)
 	}
 	t.entries[svcKey] = e
+	if t.tracker != nil && b.ServerID != "" {
+		t.tracker.Track(b.ServerID)
+	}
+	if old.backend.ServerID != b.ServerID {
+		t.forgetIfLastLocked(old.backend.ServerID)
+	}
 }
 
 func (t *RouteTable) Remove(svcKey string) {
@@ -99,6 +134,7 @@ func (t *RouteTable) Remove(svcKey string) {
 		dropClaim(t.legacy, "legacyPort", p, svcKey)
 	}
 	delete(t.entries, svcKey)
+	t.forgetIfLastLocked(e.backend.ServerID)
 }
 
 func addClaim[K comparable](m map[K][]string, kind string, k K, svcKey string) {

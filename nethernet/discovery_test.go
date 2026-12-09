@@ -288,3 +288,20 @@ func TestDiscoveryWarnsWhileACacheStaysUnsynced(t *testing.T) {
 	cancel()
 	assert.Error(t, <-done, "the wait still ends only with ctx")
 }
+
+func TestDiscoveryReadsMintAnnotation(t *testing.T) {
+	funded := b1Published()
+	funded["uniz.host/knownGoodMint"] = "true"
+	other := b1Published()
+	other["nethernet.uniz.host/serverName"] = "other.uniz.host"
+	other["nethernet.uniz.host/legacyPort"] = "30018"
+	other["uniz.host/knownGoodMint"] = "false"
+	_, rt := b1Watch(t, b1Service("mc-a", funded, b1NNPort()), b1Service("mc-b", other, b1NNPort()))
+
+	b, ok := rt.ByHost("survival.uniz.host")
+	require.True(t, ok)
+	assert.True(t, b.Mint)
+	b, ok = rt.ByHost("other.uniz.host")
+	require.True(t, ok)
+	assert.False(t, b.Mint, `only "true" mints`)
+}

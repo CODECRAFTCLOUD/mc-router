@@ -1,6 +1,10 @@
 package nethernet
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"strconv"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
 
 // Metrics are the router's own series. They register on the registerer given to
 // NewMetrics, never on the default registry the Java mc-router metrics use.
@@ -15,6 +19,7 @@ type Metrics struct {
 	RegistryQueueFull prometheus.Counter
 	LookupsDropped    *prometheus.CounterVec // kind (s, c)
 	AnswerRetries     *prometheus.CounterVec // outcome (recovered, exhausted)
+	VerifyShadow      *prometheus.CounterVec // result (ok, refused, unavailable), bound
 }
 
 func NewMetrics(reg prometheus.Registerer) *Metrics {
@@ -49,8 +54,12 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "nethernet_answer_retries_total",
 			Help: "Joins whose answer had no candidate at the pod address and whose offer was forwarded again, by how the re-forwards ended: an answer that named the pod and a registered session (recovered), or a 502 (exhausted).",
 		}, []string{"outcome"}),
+		VerifyShadow: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "nethernet_verify_shadow_total",
+			Help: "Stage-1 shadow identity checks of joins to awake servers, counted once when their session ends, by result (ok, refused, unavailable: no signing keys) and whether the session had bound.",
+		}, []string{"result", "bound"}),
 	}
-	reg.MustRegister(m.SignalingRequests, m.TLSHandshakes, m.WakeHolds, m.Sessions, m.UDPDropped, m.RegistryErrors, m.RegistryQueueFull, m.LookupsDropped, m.AnswerRetries)
+	reg.MustRegister(m.SignalingRequests, m.TLSHandshakes, m.WakeHolds, m.Sessions, m.UDPDropped, m.RegistryErrors, m.RegistryQueueFull, m.LookupsDropped, m.AnswerRetries, m.VerifyShadow)
 	return m
 }
 
@@ -99,6 +108,12 @@ func (m *Metrics) tlsHandshake(outcome string) {
 func (m *Metrics) wakeHold(outcome string) {
 	if m != nil {
 		m.WakeHolds.WithLabelValues(outcome).Inc()
+	}
+}
+
+func (m *Metrics) verifyShadow(result string, bound bool) {
+	if m != nil {
+		m.VerifyShadow.WithLabelValues(result, strconv.FormatBool(bound)).Inc()
 	}
 }
 

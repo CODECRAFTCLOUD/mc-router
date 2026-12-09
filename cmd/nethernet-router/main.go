@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/itzg/go-flagsfiller"
+	"github.com/itzg/mc-router/botguard"
 	"github.com/itzg/mc-router/nethernet"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -74,6 +75,12 @@ type Config struct {
 	WakeLimitWindow           time.Duration `default:"1h" usage:"Rolling window of --wake-limit-per-player"`
 	WakeBackoff               time.Duration `default:"5s" usage:"After the API answers booting or refuses a port's wake, reuse that answer this long instead of calling it again"`
 	MetricsBinding            string        `default:":8080" usage:"host:port serving /metrics and /healthz only"`
+	BotStoreAddr              string        `usage:"host:port of the router state store (bot-join protection); empty turns bot-join protection off"`
+	BotStorePassword          string        `usage:"Password for the router state store"`
+	NodeName                  string        `usage:"This replica's node name, keying its saved detector state; required with --bot-store-addr"`
+	BotK                      float64       `default:"6" usage:"Bot-join detection k (both baselines), used until the store's settings key is read"`
+	BotFloor                  int           `default:"5" usage:"Bot-join detection floor (distinct unknown sources a second), used until the store's settings key is read"`
+	BotBedrockMitigation      bool          `usage:"Check every join's Xbox identity while its server is under a bot attack, until the store's settings key is read"`
 	Debug                     bool          `usage:"Enable debug logs"`
 }
 
@@ -119,6 +126,9 @@ func (c *Config) validate() error {
 	}
 	if _, err := c.trustedProxies(); err != nil {
 		return err
+	}
+	if c.BotStoreAddr != "" && c.NodeName == "" {
+		return errors.New("--node-name is required with --bot-store-addr: each replica saves its detector state under its node name")
 	}
 	if c.WakeHold <= 0 || c.ProbeTimeout <= 0 {
 		return errors.New("--wake-hold and --probe-timeout must be > 0")
@@ -242,10 +252,14 @@ func run(cfg *Config) error {
 	} else {
 		logrus.Info("nethernet-router: no --redis-addr; sessions are in this replica's memory only")
 	}
+	bot, err := newBotJoin(cfg, reg)
+	if err != nil {
+		return err
+	}
 	relay, err := nethernet.NewRelay(udp[0], nethernet.NewMemoryRegistry(), shared, nethernet.RelayOptions{
 		UnboundTTL: cfg.UnboundTtl, IdleTimeout: cfg.IdleTimeout, HardReap: cfg.HardReap,
 		MaxSessions: cfg.MaxSessions, MaxSessionsPerServer: cfg.MaxSessionsPerServer,
-		MaxPerIPPerServer: cfg.MaxSessionsPerIpPerServer, Sockets: udp[1:], Metrics: metrics,
+		MaxPerIPPerServer: cfg.MaxSessionsPerIpPerServer, Sockets: udp[1:], Metrics: metrics, Bot: bot,
 	})
 	if err != nil {
 		return err
@@ -259,6 +273,15 @@ func run(cfg *Config) error {
 	}()
 
 	identity := nethernet.NewIdentityVerifier(cfg.IdentityJwksUrl, nil, nil)
+	if bot != nil {
+		identity.OnKeys = func(loaded bool) {
+			v := 0.0
+			if loaded {
+				v = 1
+			}
+			bot.Metrics.VerifyKeysLoaded.Set(v)
+		}
+	}
 	// Never awaited at shutdown: a fetch ignores cancellation for up to 10 s.
 	go refreshIdentity(ctx, identity)
 
@@ -271,13 +294,17 @@ func run(cfg *Config) error {
 		return err
 	}
 	routes := nethernet.NewRouteTable()
+	if bot != nil {
+		routes.SetTracker(bot.Guard)
+		go bot.Run(ctx)
+	}
 	if err := nethernet.WatchServices(ctx, kube, cfg.Namespace, routes); err != nil {
 		return err
 	}
 
 	opts := cfg.signalOptions()
 	opts.Routes, opts.Relay, opts.Waker = routes, relay, nethernet.NewAPIWaker(cfg.ApiUrl, cfg.ApiToken, nil)
-	opts.GetCertificate, opts.Identity, opts.Metrics = tlsGet, identity, metrics
+	opts.GetCertificate, opts.Identity, opts.Metrics, opts.Bot = tlsGet, identity, metrics, bot
 	server := nethernet.NewSignalServer(opts)
 
 	// In-flight signaling outlives ctx by up to shutdownGrace.
@@ -322,6 +349,28 @@ func (c *Config) signalOptions() nethernet.SignalOptions {
 		PerIPRate: c.SignalRatePerIp, GlobalRate: c.SignalRateGlobal, LegacyRate: c.SignalRateLegacy,
 		WakesPerPlayer: c.WakeLimitPerPlayer, WakeWindow: c.WakeLimitWindow, WakeBackoff: c.WakeBackoff,
 	}
+}
+
+// newBotJoin builds bot-join protection on the router state store, or returns
+// nil when --bot-store-addr is empty: the feature is then off and every join
+// is handled as before it existed.
+func newBotJoin(cfg *Config, reg prometheus.Registerer) (*nethernet.BotJoin, error) {
+	if cfg.BotStoreAddr == "" {
+		logrus.Info("nethernet-router: no --bot-store-addr; bot-join protection is off")
+		return nil, nil
+	}
+	st, err := botguard.NewStore(redis.NewClient(&redis.Options{
+		Addr: cfg.BotStoreAddr, Password: cfg.BotStorePassword, ContextTimeoutEnabled: true,
+	}))
+	if err != nil {
+		return nil, err
+	}
+	m := botguard.NewMetrics(reg, "nethernet", true)
+	g := botguard.New(botguard.Config{Router: "nethernet", Node: cfg.NodeName, Defaults: botguard.Settings{
+		BedrockMitigation: cfg.BotBedrockMitigation, K: cfg.BotK, Floor: cfg.BotFloor,
+	}}, st, m)
+	logrus.WithField("addr", cfg.BotStoreAddr).Info("nethernet-router: bot-join protection on")
+	return nethernet.NewBotJoin(g, st, m), nil
 }
 
 func legacyPorts(cfg *Config) []int {

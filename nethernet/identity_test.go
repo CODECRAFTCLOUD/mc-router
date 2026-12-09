@@ -561,3 +561,23 @@ func TestIdentityConcurrentCallersShareOneHangingFetch(t *testing.T) {
 	}
 	assert.EqualValues(t, 1, fetches.Load())
 }
+
+// ErrNoSigningKeys is told apart from a refusal (Ruling 6 lets those joins
+// through) and still matches errIdentity for callers that refuse on any error.
+func TestIdentityNoKeysIsErrNoSigningKeys(t *testing.T) {
+	f := identSetup(t)
+	var loaded []bool
+	f.v.OnKeys = func(ok bool) { loaded = append(loaded, ok) }
+	f.jwks.down.Store(true)
+	_, err := f.v.Verify(context.Background(), f.offer(t, nil))
+	assert.ErrorIs(t, err, ErrNoSigningKeys)
+	assert.ErrorIs(t, err, errIdentity)
+
+	f.jwks.down.Store(false)
+	f.clock.add(10 * time.Second)
+	require.NoError(t, f.v.Refresh(context.Background()))
+	_, err = f.v.Verify(context.Background(), identLineRE.ReplaceAllString(f.offer(t, nil), "a=identity:bm90LWEtdG9rZW4=\r"))
+	assert.ErrorIs(t, err, errIdentity)
+	assert.NotErrorIs(t, err, ErrNoSigningKeys, "a forged identity is a refusal, not missing keys")
+	assert.Equal(t, []bool{false, true}, loaded, "every fetch reports whether keys are loaded")
+}

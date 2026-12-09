@@ -595,8 +595,11 @@ func TestSignalRefusesToWakeWithoutAVerifiedIdentity(t *testing.T) {
 	assert.Equal(t, 2.0, testutil.ToFloat64(f.metrics.WakeHolds.WithLabelValues("identity_rejected")))
 }
 
+// Outside an attack, even with the Bedrock mitigation on, an awake server's
+// join is not checked here: BDS checks identity itself. Under attack it is
+// (TestBotJoinBedrockUnverifiedUnderAttackGets403).
 func TestSignalNeverVerifiesIdentityForAnAwakeServer(t *testing.T) {
-	f := newSigFixture(t)
+	f := newBotFixture(t, true)
 	addr := f.serve(t, 19132)
 	junk := identLineRE.ReplaceAllString(f.validOffer(t), "a=identity:bm90LWEtdG9rZW4=\r")
 	resp, _ := sigDo(t, addr, sigReq{body: junk})

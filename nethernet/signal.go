@@ -120,6 +120,9 @@ type SignalOptions struct {
 	WakeBackoff time.Duration
 	Identity    *IdentityVerifier
 	Metrics     *Metrics
+	// Bot counts joins for bot-join detection, checks them under attack and
+	// shadow-checks joins to awake servers; nil = off, joins as before.
+	Bot *BotJoin
 }
 
 // SignalServer answers NetherNet signaling: the server-list card (GET) and the
@@ -397,12 +400,17 @@ func (j *join) serve(ctx context.Context) {
 		j.card(ctx, req, b)
 		return
 	}
+	checked, ok := j.botAttempt(ctx, body, b)
+	if !ok {
+		return
+	}
 	if !s.ready(ctx, b) {
 		if _, ok := j.wake(ctx, req, body, b); !ok {
 			return
 		}
+		checked = true // the wake path verified the player
 	}
-	j.answer(ctx, req, body)
+	j.answer(ctx, req, body, !checked && s.o.Bot != nil && s.o.Identity != nil)
 }
 
 func (s *SignalServer) route(host string, localPort int) (Backend, bool) {
@@ -537,7 +545,9 @@ func (j *join) wake(ctx context.Context, req *http.Request, offer []byte, b Back
 // most maxAnswerForwards times in all, and only while the join is within
 // WakeHold of the accept and the client is still there. BDS keeps every
 // attempt; the abandoned ones time out under IDs the live connection does not use.
-func (j *join) answer(ctx context.Context, req *http.Request, offer []byte) {
+// With shadow, the registered session gets a stage-1 shadow identity check off
+// the join's path.
+func (j *join) answer(ctx context.Context, req *http.Request, offer []byte, shadow bool) {
 	s := j.s
 	fail := func(b Backend, why string, err error) {
 		logrus.WithError(err).WithField("serverId", b.ServerID).Warn("nethernet: answer refused: " + why)
@@ -650,8 +660,9 @@ func (j *join) answer(ctx context.Context, req *http.Request, offer []byte) {
 		fail(b, "rewrite", err)
 		return
 	}
-	err = s.o.Relay.Register(ctx, ans.IceUfrag+":"+off.IceUfrag, Session{
-		ServerID: b.ServerID, Target: target, IcePwd: ans.IcePwd, SignalIP: j.src, SignalIPTrusted: j.trusted,
+	pair := ans.IceUfrag + ":" + off.IceUfrag
+	err = s.o.Relay.Register(ctx, pair, Session{
+		ServerID: b.ServerID, Target: target, IcePwd: ans.IcePwd, SignalIP: j.src, SignalIPTrusted: j.trusted, Mint: b.Mint,
 	})
 	if errors.Is(err, ErrSessionCap) {
 		j.reply(http.StatusServiceUnavailable, nil, nil, "session_cap")
@@ -663,6 +674,12 @@ func (j *join) answer(ctx context.Context, req *http.Request, offer []byte) {
 	}
 	if forwards > 1 { // recovered only once the session the retry won is registered
 		s.o.Metrics.answerRetry("recovered")
+	}
+	if shadow {
+		s.o.Bot.submitShadow(func(ctx context.Context) {
+			_, err := s.o.Identity.Verify(ctx, string(offer))
+			s.o.Relay.setShadow(pair, shadowResult(err))
+		})
 	}
 	j.reply(http.StatusOK, resp.Header, []byte(rewritten), "answered")
 }

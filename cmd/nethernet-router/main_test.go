@@ -243,3 +243,57 @@ func TestTLSRefusesToStartWithABadPair(t *testing.T) {
 	_, err := newCertLoader(cert, key, 0, newFailures())
 	assert.Error(t, err)
 }
+
+func TestConfigBotJoinFlags(t *testing.T) {
+	base := []string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t"}
+	c, err := parseConfig(base)
+	require.NoError(t, err)
+	assert.Empty(t, c.BotStoreAddr)
+	assert.Equal(t, 6.0, c.BotK)
+	assert.Equal(t, 5, c.BotFloor)
+	assert.False(t, c.BotBedrockMitigation)
+
+	t.Setenv("NETHERNET_BOT_STORE_ADDR", "router-state:6379")
+	t.Setenv("NETHERNET_BOT_STORE_PASSWORD", "pw")
+	t.Setenv("NETHERNET_BOT_K", "4.5")
+	t.Setenv("NETHERNET_BOT_FLOOR", "7")
+	t.Setenv("NETHERNET_BOT_BEDROCK_MITIGATION", "true")
+	_, err = parseConfig(base)
+	assert.ErrorContains(t, err, "--node-name", "a store without a node name would share one state key across replicas")
+
+	t.Setenv("NETHERNET_NODE_NAME", "worker-1")
+	c, err = parseConfig(base)
+	require.NoError(t, err)
+	assert.Equal(t, "router-state:6379", c.BotStoreAddr)
+	assert.Equal(t, "pw", c.BotStorePassword)
+	assert.Equal(t, "worker-1", c.NodeName)
+	assert.Equal(t, 4.5, c.BotK)
+	assert.Equal(t, 7, c.BotFloor)
+	assert.True(t, c.BotBedrockMitigation)
+}
+
+// An empty store address turns the feature off: no bot-join series, and the
+// router behaves as before it existed.
+func TestBotJoinOffWithoutStoreAddr(t *testing.T) {
+	c, err := parseConfig([]string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t"})
+	require.NoError(t, err)
+	reg := prometheus.NewRegistry()
+	bot, err := newBotJoin(c, reg)
+	require.NoError(t, err)
+	assert.Nil(t, bot)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	assert.Empty(t, families)
+}
+
+func TestBotJoinOnWithStoreAddr(t *testing.T) {
+	c, err := parseConfig([]string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t",
+		"--bot-store-addr", "127.0.0.1:1", "--node-name", "worker-1", "--bot-bedrock-mitigation"})
+	require.NoError(t, err)
+	reg := prometheus.NewRegistry()
+	bot, err := newBotJoin(c, reg)
+	require.NoError(t, err)
+	require.NotNil(t, bot)
+	assert.True(t, bot.Guard.Settings().BedrockMitigation, "the CLI default holds until the settings key is read")
+	assert.NotNil(t, bot.Metrics.VerifyShadowDropped, "the NetherNet-only series are registered")
+}

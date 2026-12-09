@@ -1115,3 +1115,42 @@ func TestRelayReleasesAnAdoptedSessionWhoseDialFails(t *testing.T) {
 	assert.Equal(t, 0.0, testutil.ToFloat64(m.Sessions.WithLabelValues("srv-1", "signaled")))
 	assert.NoError(t, r.Register(t.Context(), "2c69:0002", s), "its replica slot is free again")
 }
+
+func newMintRelay(t *testing.T) (*Relay, *BotJoin, *miniredis.Miniredis) {
+	t.Helper()
+	f := newBotFixture(t, false)
+	return f.relay, f.bot, f.mr
+}
+
+// mintSession registers a session from ip and, when bound, binds it, then
+// makes it look open for age.
+func mintSession(t *testing.T, r *Relay, bds *fakeBDS, pair, ip string, mint, bound bool, age time.Duration) {
+	t.Helper()
+	s := trusted(bds, "srv-1", ip)
+	s.Mint = mint
+	require.NoError(t, r.Register(t.Context(), pair, s))
+	if bound {
+		rs, reason := r.bind(r.conn, netip.MustParseAddrPort("127.0.0.1:40000"), pair, s, true)
+		require.NotNil(t, rs, reason)
+	}
+	r.mu.Lock()
+	r.byPair[pair].created = r.byPair[pair].created.Add(-age)
+	r.mu.Unlock()
+}
+
+func TestRelayMintsAfterTenMinutesOnlyWhenMint(t *testing.T) {
+	bds := startBDS(t)
+	r, bot, mr := newMintRelay(t)
+	mintSession(t, r, bds, "a:1", "203.0.113.1", true, true, 11*time.Minute)
+	mintSession(t, r, bds, "b:1", "203.0.113.2", false, true, 11*time.Minute) // an unfunded server
+	mintSession(t, r, bds, "c:1", "203.0.113.3", true, true, 9*time.Minute)   // too short
+	mintSession(t, r, bds, "d:1", "203.0.113.4", true, false, 11*time.Minute) // never bound
+	r.closeAll()
+
+	require.Eventually(t, func() bool { return mr.Exists("kg:203.0.113.1") }, 2*time.Second, 10*time.Millisecond)
+	v, _ := mr.Get("kg:203.0.113.1")
+	assert.Equal(t, "srv-1", v, "the entry names the server that qualified it")
+	time.Sleep(100 * time.Millisecond)
+	assert.Equal(t, []string{"kg:203.0.113.1"}, mr.Keys())
+	assert.Equal(t, 1.0, testutil.ToFloat64(bot.Metrics.KnownGoodAdded.WithLabelValues("srv-1")))
+}

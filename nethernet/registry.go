@@ -30,6 +30,9 @@ type Session struct {
 	// CreatedAt is set by Relay.Register (UTC) and travels with the session, so
 	// HardReap measures from the first signal on every replica that adopts it.
 	CreatedAt time.Time `json:"createdAt"`
+	// Mint is the Backend's Mint: once bound and open knownGoodSession, the
+	// session adds its trusted SignalIP to the known-good set.
+	Mint bool `json:"mint,omitempty"`
 }
 
 // Registry maps an ICE ufrag pair ("serverUfrag:clientUfrag") to its Session
