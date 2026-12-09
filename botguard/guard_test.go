@@ -3,6 +3,7 @@ package botguard
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"sync"
 	"testing"
@@ -270,6 +271,24 @@ func TestGuardSettingsFractionalFloorTruncates(t *testing.T) {
 	f.g.poll(t.Context())
 	assert.Equal(t, Settings{JavaMitigation: true, K: 6.5, Floor: 5}, f.g.Settings())
 	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.settingsMissing))
+}
+
+// k and floor out of the API's bounds (k 2-20, floor 1-100) fall back to the
+// startup flag values, not to the last value read.
+func TestGuardSettingsOutOfBoundsFallBackToDefaults(t *testing.T) {
+	f, mr := newGuard(t)
+	require.NoError(t, mr.Set("settings", `{"k":4,"floor":7}`))
+	f.g.poll(t.Context())
+	require.Equal(t, Settings{K: 4, Floor: 7}, f.g.Settings())
+	for _, v := range []string{`{"k":1.9,"floor":0.5}`, `{"k":20.5,"floor":101}`, `{"k":-6,"floor":-5}`} {
+		require.NoError(t, mr.Set("settings", v))
+		f.g.poll(t.Context())
+		assert.Equal(t, stage1, f.g.Settings(), v)
+	}
+	require.NoError(t, mr.Set("settings", `{"k":2,"floor":100}`))
+	f.g.poll(t.Context())
+	assert.Equal(t, Settings{K: 2, Floor: 100}, f.g.Settings(), "the bounds themselves are in range")
+	assert.False(t, within(math.NaN(), 2, 20), "NaN is out of range")
 }
 
 func TestGuardSettingsDriveDetection(t *testing.T) {

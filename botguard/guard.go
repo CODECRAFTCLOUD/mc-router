@@ -343,7 +343,7 @@ func (g *Guard) poll(ctx context.Context) {
 	case !found:
 		g.m.settingsMissing.Inc()
 	default:
-		if s, err := decodeSettings(b, g.settings); err != nil {
+		if s, err := decodeSettings(b, g.settings, g.cfg.Defaults); err != nil {
 			g.m.settingsMissing.Inc()
 			logrus.WithError(err).Warn("botguard: unreadable settings key; keeping the last settings")
 		} else {
@@ -395,8 +395,10 @@ func b2f(b bool) float64 {
 }
 
 // decodeSettings reads the settings key over last, so a field the key lacks
-// keeps its last value. k and floor are JSON numbers; floor is truncated.
-func decodeSettings(b []byte, last Settings) (Settings, error) {
+// keeps its last value. k and floor are JSON numbers; floor is truncated. A k
+// or floor outside the API's bounds (k 2-20, floor 1-100) takes its value from
+// defaults, the startup flags.
+func decodeSettings(b []byte, last, defaults Settings) (Settings, error) {
 	var raw struct {
 		JavaMitigation    *bool    `json:"javaMitigation"`
 		BedrockMitigation *bool    `json:"bedrockMitigation"`
@@ -414,10 +416,19 @@ func decodeSettings(b []byte, last Settings) (Settings, error) {
 		s.BedrockMitigation = *raw.BedrockMitigation
 	}
 	if raw.K != nil {
-		s.K = *raw.K
+		s.K = defaults.K
+		if within(*raw.K, 2, 20) {
+			s.K = *raw.K
+		}
 	}
 	if raw.Floor != nil {
-		s.Floor = int(*raw.Floor)
+		s.Floor = defaults.Floor
+		if within(*raw.Floor, 1, 100) {
+			s.Floor = int(*raw.Floor)
+		}
 	}
 	return s, nil
 }
+
+// within reports whether lo <= v <= hi; NaN never is.
+func within(v, lo, hi float64) bool { return v >= lo && v <= hi }

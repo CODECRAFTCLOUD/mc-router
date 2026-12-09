@@ -1,6 +1,7 @@
 package botguard
 
 import (
+	"context"
 	"net"
 	"runtime"
 	"slices"
@@ -115,6 +116,20 @@ func TestStoreKnownGoodTimesOutFailsOpen(t *testing.T) {
 		assert.Eventually(t, func() bool { return runtime.NumGoroutine() <= before+2 }, time.Second, 10*time.Millisecond,
 			"no goroutine leak: before %d", before)
 	})
+}
+
+// A client that hung up cancels the caller's context: that is not a store
+// failure, so it counts neither as an error nor towards store_down.
+func TestStoreCallerCancelIsNotAStoreError(t *testing.T) {
+	st, _, m := newTestStore(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	known, err := st.KnownGood(ctx, "1.2.3.4")
+	assert.Error(t, err)
+	assert.False(t, known)
+	assert.Equal(t, 0.0, testutil.ToFloat64(m.storeErrors.WithLabelValues("known_good")))
+	ok, failed := st.takeCalls()
+	assert.Equal(t, [2]int64{0, 0}, [2]int64{ok, failed})
 }
 
 func TestStoreMarkKnownGoodReportsAddedOnlyOnce(t *testing.T) {

@@ -65,11 +65,16 @@ func (s *Store) takeCalls() (answered, failed int64) {
 	return s.answered.Swap(0), s.failed.Swap(0)
 }
 
-// done records a call's outcome: redis.Nil is an answer, anything else counts
-// as an error and is logged at most once a minute.
+// done records a call's outcome: redis.Nil is an answer; a cancelled caller
+// (the client hung up) is neither, since the store did nothing wrong; anything
+// else, a missed budget (DeadlineExceeded) included, counts as an error and
+// is logged at most once a minute.
 func (s *Store) done(op string, err error) error {
 	if err == nil || errors.Is(err, redis.Nil) {
 		s.answered.Add(1)
+		return err
+	}
+	if errors.Is(err, context.Canceled) {
 		return err
 	}
 	s.failed.Add(1)

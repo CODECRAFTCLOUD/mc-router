@@ -634,11 +634,12 @@ func (r *Relay) dropLocked(pair string, rs *relaySession) {
 	bound := rs.upstream != nil
 	if rs.shadow != "" {
 		// shortcut: bound is only right when the session binds on the replica
-		// that signalled it. Shadowed joins are host-entrance joins, which reach
-		// only the active pod (.243, externalTrafficPolicy Local), where their UDP
-		// binds too; legacy joins reach every pod and are never shadowed. Publish
-		// the result with the session in the shared registry if host signalling
-		// ever spreads over replicas.
+		// that signalled it. Shadowed joins are host-entrance joins, which
+		// usually land on the active pod (.243, externalTrafficPolicy Local),
+		// where their UDP binds too, but ECMP on the relay can spread a small
+		// share across pods (deviation #1551); there bound can read false.
+		// Legacy joins reach every pod and are never shadowed. Publish the
+		// result with the session in the shared registry if that share grows.
 		r.opt.Metrics.verifyShadow(rs.shadow, bound)
 	}
 	r.opt.Bot.mint(rs.s, bound, time.Since(rs.created))
