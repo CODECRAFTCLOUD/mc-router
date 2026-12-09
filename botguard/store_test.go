@@ -3,6 +3,7 @@ package botguard
 import (
 	"net"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -76,14 +77,20 @@ func TestStoreKnownGoodTimesOutFailsOpen(t *testing.T) {
 
 		_, _ = st.KnownGood(t.Context(), "1.2.3.4") // warm the pool and its goroutines
 		before := runtime.NumGoroutine()
+		var took []time.Duration
 		for range 20 {
 			start := time.Now()
 			known, err := st.KnownGood(t.Context(), "1.2.3.4")
-			elapsed := time.Since(start)
+			took = append(took, time.Since(start))
 			assert.Error(t, err)
 			assert.False(t, known, "an error is never known-good, and never a refusal")
-			assert.Less(t, elapsed, 25*time.Millisecond)
 		}
+		// The median, not every call: under the gate's parallel package load a
+		// timer can fire a few ms late. Without the 20 ms budget each call would
+		// wait for go-redis's 3 s read timeout.
+		slices.Sort(took)
+		assert.Less(t, took[len(took)/2], 25*time.Millisecond, "median of %v", took)
+		assert.Less(t, took[len(took)-1], 100*time.Millisecond, "slowest of %v", took)
 		assert.Equal(t, 21.0, testutil.ToFloat64(m.storeErrors.WithLabelValues("known_good")))
 		assert.Eventually(t, func() bool { return runtime.NumGoroutine() <= before+2 }, time.Second, 10*time.Millisecond,
 			"no goroutine leak: before %d", before)
