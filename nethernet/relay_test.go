@@ -1115,3 +1115,56 @@ func TestRelayReleasesAnAdoptedSessionWhoseDialFails(t *testing.T) {
 	assert.Equal(t, 0.0, testutil.ToFloat64(m.Sessions.WithLabelValues("srv-1", "signaled")))
 	assert.NoError(t, r.Register(t.Context(), "2c69:0002", s), "its replica slot is free again")
 }
+
+// newMintRelay routes srv-1 (funded, mints) and srv-2 (unfunded).
+func newMintRelay(t *testing.T) (*Relay, *BotJoin, *miniredis.Miniredis, *RouteTable) {
+	t.Helper()
+	f := newBotFixture(t, false)
+	f.routes.Upsert("game/mc-1", []string{"one.uniz.host"}, Backend{ServerID: "srv-1", Mint: true})
+	f.routes.Upsert("game/mc-2", []string{"two.uniz.host"}, Backend{ServerID: "srv-2"})
+	return f.relay, f.bot, f.mr, f.routes
+}
+
+// mintSession registers a session of server from ip and, when bound, binds
+// it, then makes it look open for age.
+func mintSession(t *testing.T, r *Relay, bds *fakeBDS, pair, server, ip string, bound bool, age time.Duration) {
+	t.Helper()
+	s := trusted(bds, server, ip)
+	require.NoError(t, r.Register(t.Context(), pair, s))
+	if bound {
+		rs, reason := r.bind(r.conn, netip.MustParseAddrPort("127.0.0.1:40000"), pair, s, true)
+		require.NotNil(t, rs, reason)
+	}
+	r.mu.Lock()
+	r.byPair[pair].created = r.byPair[pair].created.Add(-age)
+	r.mu.Unlock()
+}
+
+func TestRelayMintsAfterTenMinutesOnlyWhenMint(t *testing.T) {
+	bds := startBDS(t)
+	r, bot, mr, _ := newMintRelay(t)
+	mintSession(t, r, bds, "a:1", "srv-1", "203.0.113.1", true, 11*time.Minute)
+	mintSession(t, r, bds, "b:1", "srv-2", "203.0.113.2", true, 11*time.Minute)  // an unfunded server
+	mintSession(t, r, bds, "c:1", "srv-1", "203.0.113.3", true, 9*time.Minute)   // too short
+	mintSession(t, r, bds, "d:1", "srv-1", "203.0.113.4", false, 11*time.Minute) // never bound
+	mintSession(t, r, bds, "e:1", "srv-9", "203.0.113.5", true, 11*time.Minute)  // its route is gone
+	r.closeAll()
+
+	require.Eventually(t, func() bool { return mr.Exists("kg:203.0.113.1") }, 2*time.Second, 10*time.Millisecond)
+	v, _ := mr.Get("kg:203.0.113.1")
+	assert.Equal(t, "srv-1", v, "the entry names the server that qualified it")
+	time.Sleep(100 * time.Millisecond)
+	assert.Equal(t, []string{"kg:203.0.113.1"}, mr.Keys())
+	assert.Equal(t, 1.0, testutil.ToFloat64(bot.Metrics.KnownGoodAdded.WithLabelValues("srv-1")))
+}
+
+// Review I2: a revoke while a session is open stops its mint at the drop.
+func TestRelayDoesNotMintAfterARevoke(t *testing.T) {
+	bds := startBDS(t)
+	r, _, mr, routes := newMintRelay(t)
+	mintSession(t, r, bds, "a:1", "srv-1", "203.0.113.1", true, 11*time.Minute)
+	routes.Upsert("game/mc-1", []string{"one.uniz.host"}, Backend{ServerID: "srv-1"}) // annotation removed
+	r.closeAll()
+	time.Sleep(100 * time.Millisecond)
+	assert.Empty(t, mr.Keys(), "no kg: write for a revoked server")
+}

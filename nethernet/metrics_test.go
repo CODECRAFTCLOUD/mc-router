@@ -21,6 +21,7 @@ func TestNewMetricsRegistersOnTheGivenRegistry(t *testing.T) {
 	m.RegistryQueueFull.Inc()
 	m.LookupsDropped.WithLabelValues("s").Inc()
 	m.AnswerRetries.WithLabelValues("recovered").Inc()
+	m.VerifyShadow.WithLabelValues("ok", "true").Inc()
 
 	families, err := reg.Gather()
 	require.NoError(t, err)
@@ -32,7 +33,7 @@ func TestNewMetricsRegistersOnTheGivenRegistry(t *testing.T) {
 		"nethernet_signaling_requests_total", "nethernet_tls_handshakes_total", "nethernet_wake_holds_total",
 		"nethernet_sessions", "nethernet_udp_dropped_total", "nethernet_registry_errors_total",
 		"nethernet_registry_queue_full_total", "nethernet_registry_lookups_dropped_total",
-		"nethernet_answer_retries_total",
+		"nethernet_answer_retries_total", "nethernet_verify_shadow_total",
 	}, names)
 	assert.Equal(t, 1.0, testutil.ToFloat64(m.UDPDropped.WithLabelValues("unknown_peer")))
 }
@@ -46,5 +47,6 @@ func TestNilMetricsIsANoOp(t *testing.T) {
 		m.lookupDropped("s")
 		m.answerRetry("recovered")
 		m.session("srv-1", "bound", 1)
+		m.verifyShadow("ok", true)
 	})
 }

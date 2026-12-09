@@ -38,6 +38,11 @@ var errIdentity = errors.New("identity rejected")
 
 func identityErr(reason string) error { return fmt.Errorf("%w: %s", errIdentity, reason) }
 
+// ErrNoSigningKeys is Verify's error while no Microsoft signing keys are
+// loaded: the router cannot tell a real player from a forged one. It still
+// matches errIdentity, so callers that refuse on any error keep refusing.
+var ErrNoSigningKeys = identityErr("no Minecraft signing keys loaded")
+
 // IdentityVerifier checks the Minecraft identity a NetherNet offer carries
 // (spec §19.14) before the router may wake a server. It never logs a token.
 type IdentityVerifier struct {
@@ -49,6 +54,10 @@ type IdentityVerifier struct {
 	mu        sync.RWMutex
 	keys      map[string]*rsa.PublicKey
 	lastFetch time.Time
+
+	// OnKeys, when set before first use, is called after every JWKS fetch
+	// with whether any signing keys are loaded (verify_keys_loaded).
+	OnKeys func(loaded bool)
 }
 
 func NewIdentityVerifier(jwksURL string, hc *http.Client, now func() time.Time) *IdentityVerifier {
@@ -279,7 +288,7 @@ func (v *IdentityVerifier) key(ctx context.Context, kid string) (*rsa.PublicKey,
 	empty = len(v.keys) == 0
 	v.mu.RUnlock()
 	if empty {
-		return nil, identityErr("no Minecraft signing keys loaded")
+		return nil, ErrNoSigningKeys
 	}
 	return nil, identityErr("token signed by an unknown key")
 }
@@ -308,6 +317,9 @@ func (v *IdentityVerifier) fetchLocked(ctx context.Context) error {
 	v.lastFetch = v.now() // stamped at the end: callers queued behind a slow fetch do not repeat it (N-1)
 	if err == nil {
 		v.keys = keys
+	}
+	if v.OnKeys != nil {
+		v.OnKeys(len(v.keys) > 0)
 	}
 	return err
 }

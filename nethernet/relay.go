@@ -57,6 +57,7 @@ type RelayOptions struct {
 	// reply queued on its one write lock: the router ping lab's knee (2026-11-14).
 	Sockets []*net.UDPConn
 	Metrics *Metrics
+	Bot     *BotJoin // mints known-good sources when sessions end; nil = off
 }
 
 // ipServer is the per-IP cap's key.
@@ -81,6 +82,7 @@ type relaySession struct {
 
 	publishing, republish bool           // guarded by Relay.mu
 	published             netip.AddrPort // the address in nn:client; owned by the one publish in flight
+	shadow                string         // the stage-1 shadow identity result, "" until it lands; guarded by Relay.mu
 }
 
 // Relay forwards one public UDP port to many BDS pods. A client address binds
@@ -617,8 +619,29 @@ func (r *Relay) releaseIPLocked(rs *relaySession) {
 	}
 }
 
+// setShadow keeps a shadow identity result on pair's session until it drops.
+// A result that lands after its session dropped is not counted.
+func (r *Relay) setShadow(pair, result string) {
+	r.mu.Lock()
+	if rs := r.byPair[pair]; rs != nil {
+		rs.shadow = result
+	}
+	r.mu.Unlock()
+}
+
 func (r *Relay) dropLocked(pair string, rs *relaySession) {
 	delete(r.byPair, pair)
+	bound := rs.upstream != nil
+	if rs.shadow != "" {
+		// shortcut: bound is only right when the session binds on the replica
+		// that signalled it. Shadowed joins are host-entrance joins, which reach
+		// only the active pod (.243, externalTrafficPolicy Local), where their UDP
+		// binds too; legacy joins reach every pod and are never shadowed. Publish
+		// the result with the session in the shared registry if host signalling
+		// ever spreads over replicas.
+		r.opt.Metrics.verifyShadow(rs.shadow, bound)
+	}
+	r.opt.Bot.mint(rs.s, bound, time.Since(rs.created))
 	r.releaseIPLocked(rs)
 	if r.byClient[rs.client] == rs {
 		delete(r.byClient, rs.client)

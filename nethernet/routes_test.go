@@ -185,3 +185,29 @@ func TestRouteTableWarnsWhenAClaimGainsOrLosesASecondClaimant(t *testing.T) {
 		assert.Equal(t, b1Older, e.Data["winner"], "names who serves the route now")
 	}
 }
+
+type trackerCalls struct{ track, forget []string }
+
+func (c *trackerCalls) Track(id string)  { c.track = append(c.track, id) }
+func (c *trackerCalls) Forget(id string) { c.forget = append(c.forget, id) }
+
+func TestRouteTableForgetsOnLastRouteOnly(t *testing.T) {
+	rt := NewRouteTable()
+	calls := &trackerCalls{}
+	rt.SetTracker(calls)
+	rt.Upsert("game/mc-a", []string{"a.uniz.host"}, b1Backend("srv-1", 0))
+	rt.Upsert("game/mc-a2", []string{"a2.uniz.host"}, b1Backend("srv-1", 0))
+	rt.Upsert("game/mc-b", []string{"b.uniz.host"}, b1Backend("srv-2", 0))
+	assert.Contains(t, calls.track, "srv-1")
+	assert.Contains(t, calls.track, "srv-2")
+
+	rt.Remove("game/mc-a")
+	assert.Empty(t, calls.forget, "srv-1 still has a route")
+	rt.Remove("game/mc-a2")
+	assert.Equal(t, []string{"srv-1"}, calls.forget)
+
+	rt.Upsert("game/mc-b", []string{"b.uniz.host"}, b1Backend("srv-3", 0)) // the Service now names another server
+	assert.Equal(t, []string{"srv-1", "srv-2"}, calls.forget)
+	rt.Remove("game/missing")
+	assert.Equal(t, []string{"srv-1", "srv-2"}, calls.forget)
+}

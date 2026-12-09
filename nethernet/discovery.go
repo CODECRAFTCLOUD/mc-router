@@ -29,7 +29,10 @@ const (
 	AnnotationLegacyPort = "nethernet.uniz.host/legacyPort"
 	AnnotationAsleepMOTD = "nethernet.uniz.host/asleepMotd"
 	AnnotationServerID   = "nethernet.uniz.host/serverId"
-	nethernetPortName    = "nethernet"
+	// AnnotationKnownGoodMint is "true" on the Services of servers whose owner
+	// has topped up real money: only their sessions add known-good sources.
+	AnnotationKnownGoodMint = "uniz.host/knownGoodMint"
+	nethernetPortName       = "nethernet"
 )
 
 // syncWarnEvery spaces the startup warnings that name an unsynced informer
@@ -208,6 +211,7 @@ func backendOf(svc *core.Service) ([]string, Backend, bool) {
 			Addr:       netip.AddrPortFrom(ip, uint16(p.Port)),
 			LegacyPort: legacy,
 			AsleepMOTD: ann[AnnotationAsleepMOTD],
+			Mint:       ann[AnnotationKnownGoodMint] == "true",
 		}, true
 	}
 	return nil, Backend{}, false
