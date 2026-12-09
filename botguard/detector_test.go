@@ -70,6 +70,8 @@ func TestDetectorStaysUnderAttackForAnHour(t *testing.T) {
 		require.True(t, s.d.attack, "second %d", i)
 	}
 	assert.Equal(t, start, s.d.since)
+	assert.Equal(t, ewma{}, s.d.fast, "baselines frozen under attack")
+	assert.Equal(t, ewma{}, s.d.slow)
 	s.run(attackEndQuietSeconds, 0)
 	assert.False(t, s.d.attack)
 }
@@ -151,4 +153,60 @@ func TestDetectorFastSigmaNeverBelowSlow(t *testing.T) {
 	sf, ss = newDetector().sigmas()
 	assert.Equal(t, sigmaFloor, sf)
 	assert.Equal(t, sigmaFloor, ss)
+}
+
+// seeded returns a warmed detector with the given baselines.
+func seeded(fast, slow ewma, attack bool) *detector {
+	d := newDetector()
+	d.warm, d.fast, d.slow, d.attack = 0, fast, slow, attack
+	return d
+}
+
+func TestDetectorFreezesBaselinesUnderAttack(t *testing.T) {
+	d := seeded(ewma{8, 1}, ewma{8, 1}, true)
+	for range 100 {
+		d.step(30, defaultK, defaultFloor, t0)
+	}
+	assert.True(t, d.attack)
+	assert.Equal(t, ewma{8, 1}, d.fast)
+	assert.Equal(t, ewma{8, 1}, d.slow)
+}
+
+func TestDetectorQuietRule(t *testing.T) {
+	cases := []struct {
+		name       string
+		fast, slow ewma
+		x          float64
+		ends       bool
+	}{
+		// a popular server at its normal rate, above the floor: quiet on both baselines, so the attack ends
+		{"above the floor within 2σ of both", ewma{8, 1}, ewma{8, 1}, 9, true},
+		// within 2σ of the fast baseline only: not quiet, the attack holds
+		{"within 2σ of one baseline only", ewma{8, 1}, ewma{3, 1}, 9, false},
+	}
+	for _, c := range cases {
+		d := seeded(c.fast, c.slow, true)
+		for range attackEndQuietSeconds {
+			d.step(c.x, defaultK, defaultFloor, t0)
+		}
+		assert.Equal(t, !c.ends, d.attack, c.name)
+	}
+}
+
+func TestDetectorFastBaselineAloneFlags(t *testing.T) {
+	// slow (10, σ2): threshold 22; fast (0, σf raised to 2): threshold 12
+	d := seeded(ewma{0, 0}, ewma{10, 4}, false)
+	flagged, _ := d.step(15, defaultK, defaultFloor, t0)
+	assert.True(t, flagged, "a sudden flood the slow baseline misses")
+	assert.True(t, d.attack)
+}
+
+func TestDetectorClearWithoutWindowZeroesBaselines(t *testing.T) {
+	d := seeded(ewma{4, 9}, ewma{4, 9}, true)
+	d.clear()
+	for range warmupSeconds {
+		d.step(50, defaultK, defaultFloor, t0)
+	}
+	assert.Equal(t, ewma{}, d.fast, "no second kept: (0,0)")
+	assert.Equal(t, ewma{}, d.slow)
 }

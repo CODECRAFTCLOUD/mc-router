@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,11 +35,13 @@ type Store struct {
 
 	mu      sync.Mutex
 	kg      map[string]time.Time   // positive known-good answers, valid until
-	rj      map[string]rejoinState // local rejoin states, write-through to the store
+	rj      map[string]rejoinState // local rejoin states; the store write is asynchronous
+	rjPeak  int                    // len(rj) since it was last rebuilt; Go maps never shrink
 	sweptAt time.Time
+	writes  sync.WaitGroup // asynchronous writes in flight
 
-	down     atomic.Bool  // the last call failed
-	loggedAt atomic.Int64 // unix nanos of the last error log line
+	answered, failed atomic.Int64 // calls since the guard's last tick
+	loggedAt         atomic.Int64 // unix nanos of the last error log line
 }
 
 // NewStore refuses a client without ContextTimeoutEnabled: without it go-redis
@@ -50,16 +53,19 @@ func NewStore(c *redis.Client) (*Store, error) {
 	return &Store{c: c, kg: map[string]time.Time{}, rj: map[string]rejoinState{}}, nil
 }
 
-func (s *Store) isDown() bool { return s.down.Load() }
+// takeCalls returns and resets the calls answered and failed since the last take.
+func (s *Store) takeCalls() (answered, failed int64) {
+	return s.answered.Swap(0), s.failed.Swap(0)
+}
 
 // done records a call's outcome: redis.Nil is an answer, anything else counts
-// as an error, is logged at most once a minute, and marks the store down.
+// as an error and is logged at most once a minute.
 func (s *Store) done(op string, err error) error {
 	if err == nil || errors.Is(err, redis.Nil) {
-		s.down.Store(false)
+		s.answered.Add(1)
 		return err
 	}
-	s.down.Store(true)
+	s.failed.Add(1)
 	if s.m != nil {
 		s.m.storeErrors.WithLabelValues(op).Inc()
 	}
@@ -86,6 +92,10 @@ func (s *Store) sweepLocked(now time.Time) {
 		if st.PassUntil <= ms && ms-st.First > rejoinWindow.Milliseconds() {
 			delete(s.rj, k)
 		}
+	}
+	if len(s.rj) <= s.rjPeak/2 { // rebuild, so a flood's buckets are freed
+		s.rj = maps.Clone(s.rj)
+		s.rjPeak = len(s.rj)
 	}
 }
 

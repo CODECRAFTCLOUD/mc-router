@@ -1,8 +1,13 @@
 package botguard
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	mrserver "github.com/alicebob/miniredis/v2/server"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,6 +19,7 @@ func rejoinAt(t *testing.T, st *Store, at time.Time) bool {
 	t.Helper()
 	pass, err := st.Rejoin(t.Context(), rjSrv, rjSrc, at)
 	require.NoError(t, err)
+	st.writes.Wait() // the store write is asynchronous
 	return pass
 }
 
@@ -73,4 +79,52 @@ func TestRejoinStoreErrorFailsOpen(t *testing.T) {
 	pass, err := st.Rejoin(t.Context(), rjSrv, rjSrc, t0)
 	assert.Error(t, err)
 	assert.True(t, pass)
+}
+
+func TestRejoinPassFromOtherReplicaIsHonouredAndKept(t *testing.T) {
+	a, mr, _ := newTestStore(t)
+	b, err := NewStore(newTestClient(t, mr.Addr()))
+	require.NoError(t, err)
+	assert.False(t, rejoinAt(t, a, t0), "A kicks")
+	assert.True(t, rejoinAt(t, b, t0.Add(9*time.Minute)), "B passes, valid until t0+19m")
+	stored, err := mr.Get("rj:srv-1:1.2.3.4")
+	require.NoError(t, err)
+	assert.True(t, rejoinAt(t, a, t0.Add(10*time.Minute+30*time.Second)), "A honours B's pass")
+	after, err := mr.Get("rj:srv-1:1.2.3.4")
+	require.NoError(t, err)
+	assert.Equal(t, stored, after, "and does not overwrite it")
+}
+
+func TestRejoinKickStandsWhenTheWriteFails(t *testing.T) {
+	st, mr, m := newTestStore(t)
+	mr.Server().SetPreHook(func(p *mrserver.Peer, cmd string, _ ...string) bool {
+		if strings.EqualFold(cmd, "SET") {
+			p.WriteError("ERR write refused")
+			return true
+		}
+		return false
+	})
+	pass, err := st.Rejoin(t.Context(), rjSrv, rjSrc, t0)
+	assert.NoError(t, err, "the decision does not wait for the write")
+	assert.False(t, pass, "a failed write does not turn a kick into a pass")
+	st.writes.Wait()
+	assert.Equal(t, 1.0, testutil.ToFloat64(m.storeErrors.WithLabelValues("rejoin")), "the failed write is counted")
+	assert.True(t, rejoinAt(t, st, t0.Add(5*time.Second)), "the local state still lets the retry pass")
+}
+
+func TestStoreRejoinCachePrunesAndShrinks(t *testing.T) {
+	st, _, _ := newTestStore(t)
+	for i := range 1000 {
+		_, err := st.Rejoin(t.Context(), rjSrv, "198.51."+strconv.Itoa(i/256)+"."+strconv.Itoa(i%256), t0)
+		require.NoError(t, err)
+		st.writes.Wait() // one write at a time, so reads never queue behind 1000 writes
+	}
+	require.Len(t, st.rj, 1000)
+	assert.Equal(t, 1000, st.rjPeak)
+	// one more call past the window and a minute after the last sweep prunes every expired entry
+	_, err := st.Rejoin(t.Context(), rjSrv, rjSrc, t0.Add(rejoinWindow+2*time.Minute))
+	require.NoError(t, err)
+	st.writes.Wait()
+	assert.Len(t, st.rj, 1, "expired entries pruned")
+	assert.Equal(t, 1, st.rjPeak, "the map was rebuilt once it shrank by half")
 }

@@ -43,6 +43,8 @@ type savedState struct {
 	Since  int64   `json:"since"`
 	Clear  int64   `json:"clear"`
 	Saved  int64   `json:"saved"`
+	// StartedDown is the episode's bot_attack_started_store_down flag.
+	StartedDown bool `json:"startedDown"`
 }
 
 type server struct {
@@ -52,6 +54,7 @@ type server struct {
 	cleared     int64               // last admin-clear stamp applied
 	downLabel   string              // store_down label of the live bot_attack_active series
 	startedDown bool                // the current attack started while the store was down
+	retry       bool                // the restore read failed: retry it each tick until the start warm-up ends
 }
 
 // Guard runs the join-flood detector for every server routed by one router
@@ -63,15 +66,22 @@ type Guard struct {
 
 	mu       sync.Mutex
 	servers  map[string]*server
+	gone     map[string]struct{} // forgotten ids; Attempt ignores them until Track
 	settings Settings
+	down     bool // the store is down: the last second with calls had failures and no answer
 }
 
+// New panics when cfg.Node is empty: every replica would then share one state
+// key per server and restore each other's attacks.
 func New(cfg Config, st *Store, m *Metrics) *Guard {
+	if cfg.Node == "" {
+		panic("botguard: Config.Node is empty; set NODE_NAME")
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
 	st.m = m
-	g := &Guard{cfg: cfg, st: st, m: m, servers: map[string]*server{}, settings: cfg.Defaults}
+	g := &Guard{cfg: cfg, st: st, m: m, servers: map[string]*server{}, gone: map[string]struct{}{}, settings: cfg.Defaults}
 	g.setMitigationGauge(cfg.Defaults)
 	return g
 }
@@ -100,22 +110,34 @@ func (g *Guard) Run(ctx context.Context) {
 
 // Attempt counts one join attempt. source is the distinctness key for this
 // second (Source's key when ok, else the raw address); known attempts are
-// counted in join_attempts_total but skip the detector.
+// counted in join_attempts_total but skip the detector. An attempt for a
+// forgotten server is ignored until Track.
 func (g *Guard) Attempt(serverID, source string, known bool) {
 	kind := "unknown"
 	if known {
 		kind = "known"
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, gone := g.gone[serverID]; gone {
+		return // a connection that resolved the route just before it went
 	}
 	if g.m.nethernet {
 		g.m.JoinAttempts.WithLabelValues(serverID, kind, "host").Inc()
 	} else {
 		g.m.JoinAttempts.WithLabelValues(serverID, kind).Inc()
 	}
-	g.mu.Lock()
 	sv := g.serverLocked(serverID)
 	if !known {
 		sv.cur[source] = struct{}{}
 	}
+}
+
+// Track tells the guard a route for serverID exists, undoing an earlier
+// Forget. The routers call it when a route appears.
+func (g *Guard) Track(serverID string) {
+	g.mu.Lock()
+	delete(g.gone, serverID)
 	g.mu.Unlock()
 }
 
@@ -136,8 +158,9 @@ func (g *Guard) Settings() Settings {
 // series that carries its id.
 func (g *Guard) Forget(serverID string) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	delete(g.servers, serverID)
-	g.mu.Unlock()
+	g.gone[serverID] = struct{}{}
 	g.m.forget(serverID)
 }
 
@@ -175,7 +198,12 @@ func (g *Guard) tick(ctx context.Context) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	k, floor := g.settings.K, g.settings.Floor
-	down := g.st.isDown()
+	if answered, failed := g.st.takeCalls(); failed > 0 && answered == 0 {
+		g.down = true
+	} else if answered > 0 {
+		g.down = false
+	}
+	down := g.down
 	for id, sv := range g.servers {
 		if sv.pending {
 			continue // registered after this tick's restore; next tick
@@ -186,6 +214,9 @@ func (g *Guard) tick(ctx context.Context) {
 		}
 		warming, was := sv.det.warm > 0, sv.det.attack
 		flagged, score := sv.det.step(x, k, floor, now)
+		if sv.det.warm == 0 {
+			sv.retry = false
+		}
 		if sv.det.attack && !was {
 			sv.startedDown = down
 		}
@@ -219,7 +250,7 @@ func (g *Guard) restorePending(ctx context.Context, now time.Time) {
 	g.mu.Lock()
 	var ids []string
 	for id, sv := range g.servers {
-		if sv.pending {
+		if sv.pending || sv.retry {
 			ids = append(ids, id)
 		}
 	}
@@ -240,11 +271,11 @@ func (g *Guard) restorePending(ctx context.Context, now time.Time) {
 	defer g.mu.Unlock()
 	for i, id := range ids {
 		sv, ok := g.servers[id]
-		if !ok || !sv.pending {
+		if !ok || !(sv.pending || sv.retry) {
 			continue
 		}
 		sv.pending = false
-		if err != nil {
+		if sv.retry = err != nil && sv.det.warm > 0; err != nil {
 			continue
 		}
 		if raw, ok := vs[i].(string); ok {
@@ -263,7 +294,7 @@ func restoreLocked(sv *server, raw string, now time.Time) {
 	d.fast, d.slow, d.warm = ewma{s.FM, s.FV}, ewma{s.SM, s.SV}, 0
 	sv.cleared = s.Clear
 	if s.Attack && now.UnixMilli()-s.Saved < restoreAttackUnder.Milliseconds() {
-		d.attack, d.since = true, time.UnixMilli(s.Since)
+		d.attack, d.since, sv.startedDown = true, time.UnixMilli(s.Since), s.StartedDown
 	}
 }
 
@@ -292,7 +323,8 @@ func (g *Guard) save(ctx context.Context) {
 			continue // no baselines yet: a restore must start warm-up again
 		}
 		b, _ := json.Marshal(savedState{FM: d.fast.mean, FV: d.fast.v, SM: d.slow.mean, SV: d.slow.v,
-			Attack: d.attack, Since: d.since.UnixMilli(), Clear: sv.cleared, Saved: now})
+			Attack: d.attack, Since: d.since.UnixMilli(), Clear: sv.cleared, Saved: now,
+			StartedDown: d.attack && sv.startedDown})
 		kv[g.stateKey(id)] = b
 	}
 	g.mu.Unlock()
@@ -311,8 +343,8 @@ func (g *Guard) poll(ctx context.Context) {
 	case !found:
 		g.m.settingsMissing.Inc()
 	default:
-		s := g.settings // fields the key lacks keep their last value
-		if err := json.Unmarshal(b, &s); err != nil {
+		if s, err := decodeSettings(b, g.settings); err != nil {
+			g.m.settingsMissing.Inc()
 			logrus.WithError(err).Warn("botguard: unreadable settings key; keeping the last settings")
 		} else {
 			g.settings = s
@@ -360,4 +392,32 @@ func b2f(b bool) float64 {
 		return 1
 	}
 	return 0
+}
+
+// decodeSettings reads the settings key over last, so a field the key lacks
+// keeps its last value. k and floor are JSON numbers; floor is truncated.
+func decodeSettings(b []byte, last Settings) (Settings, error) {
+	var raw struct {
+		JavaMitigation    *bool    `json:"javaMitigation"`
+		BedrockMitigation *bool    `json:"bedrockMitigation"`
+		K                 *float64 `json:"k"`
+		Floor             *float64 `json:"floor"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return last, err
+	}
+	s := last
+	if raw.JavaMitigation != nil {
+		s.JavaMitigation = *raw.JavaMitigation
+	}
+	if raw.BedrockMitigation != nil {
+		s.BedrockMitigation = *raw.BedrockMitigation
+	}
+	if raw.K != nil {
+		s.K = *raw.K
+	}
+	if raw.Floor != nil {
+		s.Floor = int(*raw.Floor)
+	}
+	return s, nil
 }

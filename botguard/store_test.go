@@ -51,7 +51,8 @@ func TestStoreKnownGoodTimesOutFailsOpen(t *testing.T) {
 		assert.Error(t, err)
 		assert.False(t, known)
 		assert.Equal(t, 1.0, testutil.ToFloat64(m.storeErrors.WithLabelValues("known_good")))
-		assert.True(t, st.isDown())
+		ok, failed := st.takeCalls()
+		assert.Equal(t, [2]int64{0, 1}, [2]int64{ok, failed})
 	})
 
 	t.Run("a listener that never answers", func(t *testing.T) {

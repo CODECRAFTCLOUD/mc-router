@@ -53,8 +53,10 @@ func newDetector() *detector {
 	return d
 }
 
+// startWarmup restarts learning; with no second kept the baselines end at (0,0).
 func (d *detector) startWarmup() {
 	d.warm, d.warmN, d.warmSum, d.warmSq = warmupSeconds, 0, 0, 0
+	d.fast, d.slow = ewma{}, ewma{}
 }
 
 func (d *detector) sigmas() (sf, ss float64) {

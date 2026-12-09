@@ -261,6 +261,15 @@ func TestGuardSettingsMissingKeepsLastValue(t *testing.T) {
 	require.NoError(t, mr.Set("settings", `not json`))
 	f.g.poll(t.Context())
 	assert.Equal(t, want, f.g.Settings(), "an unreadable value: last value kept")
+	assert.Equal(t, 2.0, testutil.ToFloat64(f.m.settingsMissing), "and counted")
+}
+
+func TestGuardSettingsFractionalFloorTruncates(t *testing.T) {
+	f, mr := newGuard(t)
+	require.NoError(t, mr.Set("settings", `{"javaMitigation":true,"bedrockMitigation":false,"k":6.5,"floor":5.5}`))
+	f.g.poll(t.Context())
+	assert.Equal(t, Settings{JavaMitigation: true, K: 6.5, Floor: 5}, f.g.Settings())
+	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.settingsMissing))
 }
 
 func TestGuardSettingsDriveDetection(t *testing.T) {
@@ -300,4 +309,110 @@ func TestGuardRunPollsAtStartAndStops(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Run did not return after cancel")
 	}
+}
+
+func TestGuardRestoresStartedStoreDown(t *testing.T) {
+	a, mr := newGuard(t)
+	a.warm(t, gid)
+	mr.SetError("LOADING")
+	a.g.save(t.Context()) // a second with only failed calls: the store is down
+	a.flood(gid, 20)
+	a.second(t)
+	require.True(t, a.g.UnderAttack(gid))
+	assertGauge(t, 1, a.m.attackStartedStoreDown.WithLabelValues(gid))
+	mr.SetError("")
+	a.g.save(t.Context())
+	saved := a.clk.now()
+
+	b := newGuardOn(t, mr, "node-a", saved.Add(10*time.Second), false)
+	b.g.Attempt(gid, "203.0.113.1", true)
+	b.second(t)
+	require.True(t, b.g.UnderAttack(gid))
+	assertGauge(t, 1, b.m.attackStartedStoreDown.WithLabelValues(gid), "the episode keeps its flag across a restart")
+}
+
+func TestGuardStoreDownNeedsAWholeSecondOfFailures(t *testing.T) {
+	f, mr := newGuard(t)
+	f.warm(t, gid)
+	f.g.ForceAttackForTest(gid)
+	label := func() string { return series(t, f.reg, "mc_router_bot_attack_active")[0]["store_down"] }
+
+	for _, failLast := range []bool{false, true} {
+		calls := []string{"LOADING", ""}
+		if failLast {
+			calls = []string{"", "LOADING"}
+		}
+		for _, e := range calls {
+			mr.SetError(e)
+			_, _ = f.g.st.KnownGood(t.Context(), "1.2.3.4")
+		}
+		f.second(t)
+		assert.Equal(t, "false", label(), "one failure among answers is not down (failure last: %v)", failLast)
+	}
+
+	mr.SetError("LOADING")
+	_, _ = f.g.st.KnownGood(t.Context(), "1.2.3.4")
+	f.second(t)
+	assert.Equal(t, "true", label(), "a second of failures only is down")
+	f.second(t)
+	assert.Equal(t, "true", label(), "a second with no call keeps the last value")
+
+	mr.SetError("")
+	_, _ = f.g.st.KnownGood(t.Context(), "1.2.3.4")
+	f.second(t)
+	assert.Equal(t, "false", label())
+}
+
+func TestGuardRetriesAFailedRestore(t *testing.T) {
+	a, mr := newGuard(t)
+	a.warm(t, gid)
+	a.g.ForceAttackForTest(gid)
+	a.g.save(t.Context())
+	saved := a.clk.now()
+
+	b := newGuardOn(t, mr, "node-a", saved.Add(5*time.Second), false)
+	b.g.Attempt(gid, "203.0.113.1", true)
+	mr.SetError("LOADING")
+	b.second(t)
+	require.False(t, b.g.UnderAttack(gid), "the first read failed: warm-up")
+	mr.SetError("")
+	b.second(t)
+	assert.True(t, b.g.UnderAttack(gid), "the next tick retries and restores the fresh attack")
+	assert.Equal(t, 0, b.g.servers[gid].det.warm)
+}
+
+func TestGuardStopsRetryingRestoreAfterWarmup(t *testing.T) {
+	f, mr := newGuard(t)
+	f.g.Attempt(gid, "203.0.113.1", true)
+	mr.SetError("LOADING")
+	for range warmupSeconds {
+		f.second(t)
+	}
+	mr.SetError("")
+	require.Equal(t, 0, f.g.servers[gid].det.warm)
+	assert.False(t, f.g.servers[gid].retry, "warm-up ended: no more restore reads")
+}
+
+func TestGuardAttemptAfterForgetIsIgnoredUntilTrack(t *testing.T) {
+	f, _ := newGuard(t)
+	f.g.Attempt(gid, "198.51.100.1", false)
+	f.g.Forget(gid)
+	f.g.Attempt(gid, "198.51.100.1", false)
+	_, back := f.g.servers[gid]
+	assert.False(t, back, "a late attempt does not bring a forgotten server back")
+	assert.Zero(t, serverIDs(t, f.reg)[gid])
+
+	f.g.Track(gid)
+	f.g.Attempt(gid, "198.51.100.1", false)
+	_, back = f.g.servers[gid]
+	assert.True(t, back, "a route appeared again")
+}
+
+func TestGuardNewRefusesEmptyNode(t *testing.T) {
+	mr := miniredis.RunT(t)
+	st, err := NewStore(newTestClient(t, mr.Addr()))
+	require.NoError(t, err)
+	assert.Panics(t, func() {
+		New(Config{Router: "mc-router", Defaults: stage1}, st, NewMetrics(prometheus.NewRegistry(), "mc_router", false))
+	})
 }
