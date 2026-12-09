@@ -74,3 +74,21 @@ func TestReadPacketAcceptsHandshakesUnderTheCap(t *testing.T) {
 		})
 	}
 }
+
+func TestReadPacketHandshakeCapBoundary(t *testing.T) {
+	// Body = packet ID (1) + protocol varint (2) + string length varint (2) + host + port (2) + next state (1).
+	frameOfLength := func(length int) []byte {
+		frame := handshakeFrame(t, "mc.example.com\x00"+strings.Repeat("p", length-8-len("mc.example.com\x00")))
+		var want bytes.Buffer
+		require.NoError(t, WriteVarInt(&want, int32(length)))
+		require.True(t, bytes.HasPrefix(frame, want.Bytes()), "frame length is not %d", length)
+		return frame
+	}
+
+	packet, err := ReadPacket(bufio.NewReader(bytes.NewReader(frameOfLength(16384))), nil, StateHandshaking)
+	require.NoError(t, err)
+	assert.Equal(t, 16384+PacketLengthFieldBytes, packet.Length)
+
+	_, err = ReadPacket(bufio.NewReader(bytes.NewReader(frameOfLength(16385))), nil, StateHandshaking)
+	assert.ErrorContains(t, err, "frame length 16385 too large")
+}
