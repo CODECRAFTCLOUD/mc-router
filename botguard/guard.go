@@ -1,0 +1,363 @@
+package botguard
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/sirupsen/logrus"
+)
+
+const (
+	saveEvery          = 10 * time.Second
+	pollEvery          = 30 * time.Second
+	restoreAttackUnder = 60 * time.Second
+)
+
+// Settings are the runtime settings, JSON in the store key "settings"; the
+// field names are the API's contract.
+type Settings struct {
+	JavaMitigation    bool    `json:"javaMitigation"`
+	BedrockMitigation bool    `json:"bedrockMitigation"`
+	K                 float64 `json:"k"`
+	Floor             int     `json:"floor"`
+}
+
+type Config struct {
+	Router   string   // "mc-router" | "nethernet"; part of the state key
+	Node     string   // node name, from the NODE_NAME env
+	Defaults Settings // CLI defaults before the key is ever read
+	Now      func() time.Time
+}
+
+// savedState is a server's detector as saved at state:<router>:<node>:<id>;
+// times are unix ms, clear is the last admin-clear stamp applied.
+type savedState struct {
+	FM     float64 `json:"fm"`
+	FV     float64 `json:"fv"`
+	SM     float64 `json:"sm"`
+	SV     float64 `json:"sv"`
+	Attack bool    `json:"attack"`
+	Since  int64   `json:"since"`
+	Clear  int64   `json:"clear"`
+	Saved  int64   `json:"saved"`
+}
+
+type server struct {
+	det         *detector
+	cur         map[string]struct{} // distinct unknown sources this second
+	pending     bool                // saved state not read yet
+	cleared     int64               // last admin-clear stamp applied
+	downLabel   string              // store_down label of the live bot_attack_active series
+	startedDown bool                // the current attack started while the store was down
+}
+
+// Guard runs the join-flood detector for every server routed by one router
+// replica, and keeps its state and settings in step with the store.
+type Guard struct {
+	cfg Config
+	st  *Store
+	m   *Metrics
+
+	mu       sync.Mutex
+	servers  map[string]*server
+	settings Settings
+}
+
+func New(cfg Config, st *Store, m *Metrics) *Guard {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	st.m = m
+	g := &Guard{cfg: cfg, st: st, m: m, servers: map[string]*server{}, settings: cfg.Defaults}
+	g.setMitigationGauge(cfg.Defaults)
+	return g
+}
+
+// Run ticks the detector every second, saves its state every 10 s and polls
+// settings and admin clears every 30 s, until ctx is done.
+func (g *Guard) Run(ctx context.Context) {
+	g.poll(ctx)
+	tick, save, poll := time.NewTicker(time.Second), time.NewTicker(saveEvery), time.NewTicker(pollEvery)
+	defer tick.Stop()
+	defer save.Stop()
+	defer poll.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			g.tick(ctx)
+		case <-save.C:
+			g.save(ctx)
+		case <-poll.C:
+			g.poll(ctx)
+		}
+	}
+}
+
+// Attempt counts one join attempt. source is the distinctness key for this
+// second (Source's key when ok, else the raw address); known attempts are
+// counted in join_attempts_total but skip the detector.
+func (g *Guard) Attempt(serverID, source string, known bool) {
+	kind := "unknown"
+	if known {
+		kind = "known"
+	}
+	if g.m.nethernet {
+		g.m.JoinAttempts.WithLabelValues(serverID, kind, "host").Inc()
+	} else {
+		g.m.JoinAttempts.WithLabelValues(serverID, kind).Inc()
+	}
+	g.mu.Lock()
+	sv := g.serverLocked(serverID)
+	if !known {
+		sv.cur[source] = struct{}{}
+	}
+	g.mu.Unlock()
+}
+
+func (g *Guard) UnderAttack(serverID string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	sv, ok := g.servers[serverID]
+	return ok && sv.det.attack
+}
+
+func (g *Guard) Settings() Settings {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.settings
+}
+
+// Forget drops a server whose last route is gone: its detector state and every
+// series that carries its id.
+func (g *Guard) Forget(serverID string) {
+	g.mu.Lock()
+	delete(g.servers, serverID)
+	g.mu.Unlock()
+	g.m.forget(serverID)
+}
+
+// ForceAttackForTest puts a server under attack now, past warm-up and with no
+// restore pending. Test-only: the routers' tests use it to exercise mitigation.
+func (g *Guard) ForceAttackForTest(serverID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	sv := g.serverLocked(serverID)
+	sv.pending = false
+	sv.det.warm = 0
+	sv.det.attack, sv.det.since, sv.det.quietRun = true, g.cfg.Now(), 0
+}
+
+func (g *Guard) serverLocked(id string) *server {
+	sv, ok := g.servers[id]
+	if !ok {
+		sv = &server{det: newDetector(), cur: map[string]struct{}{}, pending: true}
+		g.servers[id] = sv
+		// present from the start, so increase() sees the first seconds
+		g.m.attackSeconds.WithLabelValues(id)
+		g.m.flaggedSeconds.WithLabelValues(id)
+	}
+	return sv
+}
+
+func (g *Guard) stateKey(id string) string {
+	return "state:" + g.cfg.Router + ":" + g.cfg.Node + ":" + id
+}
+
+func (g *Guard) tick(ctx context.Context) {
+	now := g.cfg.Now()
+	g.restorePending(ctx, now)
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	k, floor := g.settings.K, g.settings.Floor
+	down := g.st.isDown()
+	for id, sv := range g.servers {
+		if sv.pending {
+			continue // registered after this tick's restore; next tick
+		}
+		x := float64(len(sv.cur))
+		if len(sv.cur) > 0 {
+			sv.cur = map[string]struct{}{} // a fresh map frees a flood's buckets
+		}
+		warming, was := sv.det.warm > 0, sv.det.attack
+		flagged, score := sv.det.step(x, k, floor, now)
+		if sv.det.attack && !was {
+			sv.startedDown = down
+		}
+		g.m.unknownSources.WithLabelValues(id).Observe(x)
+		if !warming {
+			g.m.botScore.WithLabelValues(id).Observe(score)
+		}
+		if flagged {
+			g.m.flaggedSeconds.WithLabelValues(id).Inc()
+		}
+		if sv.det.attack {
+			g.m.attackSeconds.WithLabelValues(id).Inc()
+		}
+		g.setAttackGaugesLocked(id, sv, down)
+	}
+}
+
+func (g *Guard) setAttackGaugesLocked(id string, sv *server, down bool) {
+	label := strconv.FormatBool(down)
+	if sv.downLabel != "" && sv.downLabel != label {
+		g.m.attackActive.DeleteLabelValues(id, sv.downLabel)
+	}
+	sv.downLabel = label
+	g.m.attackActive.WithLabelValues(id, label).Set(b2f(sv.det.attack))
+	g.m.attackStartedStoreDown.WithLabelValues(id).Set(b2f(sv.det.attack && sv.startedDown))
+}
+
+// restorePending reads the saved state and the clear stamp of every server
+// seen for the first time. With nothing to restore it stays in warm-up.
+func (g *Guard) restorePending(ctx context.Context, now time.Time) {
+	g.mu.Lock()
+	var ids []string
+	for id, sv := range g.servers {
+		if sv.pending {
+			ids = append(ids, id)
+		}
+	}
+	g.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	keys := make([]string, 0, 2*len(ids))
+	for _, id := range ids {
+		keys = append(keys, g.stateKey(id))
+	}
+	for _, id := range ids {
+		keys = append(keys, "clear:"+id)
+	}
+	vs, err := g.st.mget(ctx, "restore", keys)
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for i, id := range ids {
+		sv, ok := g.servers[id]
+		if !ok || !sv.pending {
+			continue
+		}
+		sv.pending = false
+		if err != nil {
+			continue
+		}
+		if raw, ok := vs[i].(string); ok {
+			restoreLocked(sv, raw, now)
+		}
+		applyClearLocked(sv, vs[len(ids)+i])
+	}
+}
+
+func restoreLocked(sv *server, raw string, now time.Time) {
+	var s savedState
+	if json.Unmarshal([]byte(raw), &s) != nil {
+		return
+	}
+	d := sv.det
+	d.fast, d.slow, d.warm = ewma{s.FM, s.FV}, ewma{s.SM, s.SV}, 0
+	sv.cleared = s.Clear
+	if s.Attack && now.UnixMilli()-s.Saved < restoreAttackUnder.Milliseconds() {
+		d.attack, d.since = true, time.UnixMilli(s.Since)
+	}
+}
+
+// applyClearLocked applies an admin-clear stamp (unix ms) newer than the last
+// one this server applied.
+func applyClearLocked(sv *server, v any) {
+	raw, ok := v.(string)
+	if !ok {
+		return
+	}
+	stamp, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || stamp <= sv.cleared {
+		return
+	}
+	sv.cleared = stamp
+	sv.det.clear()
+}
+
+func (g *Guard) save(ctx context.Context) {
+	now := g.cfg.Now().UnixMilli()
+	kv := map[string][]byte{}
+	g.mu.Lock()
+	for id, sv := range g.servers {
+		d := sv.det
+		if sv.pending || d.warm > 0 {
+			continue // no baselines yet: a restore must start warm-up again
+		}
+		b, _ := json.Marshal(savedState{FM: d.fast.mean, FV: d.fast.v, SM: d.slow.mean, SV: d.slow.v,
+			Attack: d.attack, Since: d.since.UnixMilli(), Clear: sv.cleared, Saved: now})
+		kv[g.stateKey(id)] = b
+	}
+	g.mu.Unlock()
+	if len(kv) > 0 {
+		_ = g.st.setAll(ctx, "save", kv, stateTTL)
+	}
+}
+
+// poll reads the settings key and the admin-clear stamps of known servers.
+// A missing key or a store error keeps the last settings read.
+func (g *Guard) poll(ctx context.Context) {
+	b, found, err := g.st.get(ctx, "settings", "settings")
+	g.mu.Lock()
+	switch {
+	case err != nil:
+	case !found:
+		g.m.settingsMissing.Inc()
+	default:
+		s := g.settings // fields the key lacks keep their last value
+		if err := json.Unmarshal(b, &s); err != nil {
+			logrus.WithError(err).Warn("botguard: unreadable settings key; keeping the last settings")
+		} else {
+			g.settings = s
+		}
+	}
+	g.setMitigationGauge(g.settings)
+	var ids []string
+	for id, sv := range g.servers {
+		if !sv.pending {
+			ids = append(ids, id)
+		}
+	}
+	g.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		keys[i] = "clear:" + id
+	}
+	vs, err := g.st.mget(ctx, "clear", keys)
+	if err != nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for i, id := range ids {
+		if sv, ok := g.servers[id]; ok {
+			applyClearLocked(sv, vs[i])
+		}
+	}
+}
+
+func (g *Guard) setMitigationGauge(s Settings) {
+	on := s.JavaMitigation
+	if g.m.nethernet {
+		on = s.BedrockMitigation
+	}
+	g.m.mitigationEnabled.Set(b2f(on))
+}
+
+func b2f(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
+}

@@ -1,0 +1,303 @@
+package botguard
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const gid = "srv-1"
+
+var stage1 = Settings{K: defaultK, Floor: defaultFloor}
+
+type testClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *testClock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *testClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+type guardFixture struct {
+	g   *Guard
+	clk *testClock
+	m   *Metrics
+	reg *prometheus.Registry
+}
+
+func newGuardOn(t *testing.T, mr *miniredis.Miniredis, node string, at time.Time, nethernet bool) *guardFixture {
+	t.Helper()
+	st, err := NewStore(newTestClient(t, mr.Addr()))
+	require.NoError(t, err)
+	reg := prometheus.NewRegistry()
+	prefix, router := "mc_router", "mc-router"
+	if nethernet {
+		prefix, router = "nethernet", "nethernet"
+	}
+	m := NewMetrics(reg, prefix, nethernet)
+	clk := &testClock{t: at}
+	g := New(Config{Router: router, Node: node, Defaults: stage1, Now: clk.now}, st, m)
+	return &guardFixture{g: g, clk: clk, m: m, reg: reg}
+}
+
+func newGuard(t *testing.T) (*guardFixture, *miniredis.Miniredis) {
+	mr := miniredis.RunT(t)
+	return newGuardOn(t, mr, "node-a", t0, false), mr
+}
+
+// second ends one second: the clock moves on and the guard ticks.
+func (f *guardFixture) second(t *testing.T) {
+	f.clk.advance(time.Second)
+	f.g.tick(t.Context())
+}
+
+func (f *guardFixture) flood(id string, x int) {
+	for i := range x {
+		f.g.Attempt(id, fmt.Sprintf("198.51.100.%d", i), false)
+	}
+}
+
+// warm registers id and runs it through warm-up at x=0.
+func (f *guardFixture) warm(t *testing.T, id string) {
+	f.g.Attempt(id, "203.0.113.1", true)
+	for range warmupSeconds {
+		f.second(t)
+	}
+	require.Equal(t, 0, f.g.servers[id].det.warm)
+}
+
+func (f *guardFixture) lastX(id string) float64 {
+	d := f.g.servers[id].det
+	return d.ring[(d.ringAt+clearWindowSeconds-1)%clearWindowSeconds]
+}
+
+func TestDetectorOneSourceCannotStartAnAttack(t *testing.T) {
+	f, _ := newGuard(t)
+	f.warm(t, gid)
+	for range 120 {
+		for range 1000 {
+			f.g.Attempt(gid, "198.51.100.7", false)
+		}
+		f.second(t)
+		require.Equal(t, 1.0, f.lastX(gid))
+		require.False(t, f.g.UnderAttack(gid))
+	}
+}
+
+func TestDetectorKnownSourcesAreNotCounted(t *testing.T) {
+	f, _ := newGuard(t)
+	f.warm(t, gid)
+	for i := range 100 {
+		f.g.Attempt(gid, fmt.Sprintf("198.51.100.%d", i), true)
+	}
+	f.second(t)
+	assert.Equal(t, 0.0, f.lastX(gid))
+	assert.False(t, f.g.UnderAttack(gid))
+	assert.Equal(t, 101.0, testutil.ToFloat64(f.m.JoinAttempts.WithLabelValues(gid, "known")))
+	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.JoinAttempts.WithLabelValues(gid, "unknown")))
+}
+
+func TestGuardFloodStartsAttack(t *testing.T) {
+	f, _ := newGuard(t)
+	f.warm(t, gid)
+	f.flood(gid, 6)
+	f.second(t)
+	assert.True(t, f.g.UnderAttack(gid))
+	assert.False(t, f.g.UnderAttack("srv-unknown"))
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.flaggedSeconds.WithLabelValues(gid)))
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.attackSeconds.WithLabelValues(gid)))
+}
+
+func TestGuardSavesAndRestoresAttackOnlyWhenFresh(t *testing.T) {
+	a, mr := newGuard(t)
+	a.warm(t, gid)
+	a.flood(gid, 20)
+	a.second(t)
+	require.True(t, a.g.UnderAttack(gid))
+	a.g.save(t.Context())
+	saved := a.clk.now()
+	key := "state:mc-router:node-a:" + gid
+	require.True(t, mr.Exists(key))
+	assert.Equal(t, 24*time.Hour, mr.TTL(key))
+
+	b := newGuardOn(t, mr, "node-a", saved.Add(30*time.Second), false)
+	b.g.Attempt(gid, "203.0.113.1", true)
+	b.second(t)
+	assert.True(t, b.g.UnderAttack(gid), "restored from a save 30 s old")
+	assert.Equal(t, 0, b.g.servers[gid].det.warm)
+
+	c := newGuardOn(t, mr, "node-a", saved.Add(90*time.Second), false)
+	c.g.Attempt(gid, "203.0.113.1", true)
+	c.second(t)
+	assert.False(t, c.g.UnderAttack(gid), "a save 90 s old restores no attack")
+	assert.Equal(t, 0, c.g.servers[gid].det.warm, "but restores the baselines")
+
+	d := newGuardOn(t, mr, "node-b", saved.Add(30*time.Second), false)
+	d.g.Attempt(gid, "203.0.113.1", true)
+	d.second(t)
+	assert.False(t, d.g.UnderAttack(gid), "another node's save is not ours")
+	assert.Equal(t, warmupSeconds-1, d.g.servers[gid].det.warm)
+}
+
+func TestGuardDoesNotSaveDuringWarmup(t *testing.T) {
+	f, mr := newGuard(t)
+	f.g.Attempt(gid, "203.0.113.1", true)
+	f.second(t)
+	f.g.save(t.Context())
+	assert.False(t, mr.Exists("state:mc-router:node-a:"+gid))
+}
+
+func setClear(t *testing.T, mr *miniredis.Miniredis, id string, at time.Time) {
+	require.NoError(t, mr.Set("clear:"+id, strconv.FormatInt(at.UnixMilli(), 10)))
+}
+
+func TestGuardClearResetsBaselinesFromLast10Minutes(t *testing.T) {
+	f, mr := newGuard(t)
+	f.warm(t, gid)
+	for i := range clearWindowSeconds {
+		f.flood(gid, 1+2*(i%2)) // 1, 3, 1, 3, ...: mean 2, population variance 1
+		f.second(t)
+	}
+	f.g.ForceAttackForTest(gid)
+	setClear(t, mr, gid, f.clk.now())
+	f.g.poll(t.Context())
+	d := f.g.servers[gid].det
+	assert.False(t, f.g.UnderAttack(gid))
+	assert.Equal(t, 0, d.warm)
+	assert.InDelta(t, 2, d.fast.mean, 1e-9)
+	assert.InDelta(t, 2, d.slow.mean, 1e-9)
+	assert.InDelta(t, 1, d.fast.v, 1e-9)
+	assert.InDelta(t, 1, d.slow.v, 1e-9)
+}
+
+func TestGuardClearWithoutWindowStartsWarmup(t *testing.T) {
+	f, mr := newGuard(t)
+	f.warm(t, gid) // 300 s seen, under the 600 s window
+	f.g.ForceAttackForTest(gid)
+	setClear(t, mr, gid, f.clk.now())
+	f.g.poll(t.Context())
+	assert.False(t, f.g.UnderAttack(gid))
+	assert.Equal(t, warmupSeconds, f.g.servers[gid].det.warm)
+}
+
+func TestGuardClearStampAppliedOnce(t *testing.T) {
+	f, mr := newGuard(t)
+	f.warm(t, gid)
+	f.g.ForceAttackForTest(gid)
+	setClear(t, mr, gid, f.clk.now())
+	f.g.poll(t.Context())
+	require.False(t, f.g.UnderAttack(gid))
+
+	f.g.ForceAttackForTest(gid)
+	f.g.poll(t.Context())
+	assert.True(t, f.g.UnderAttack(gid), "the same stamp is not applied again")
+
+	setClear(t, mr, gid, f.clk.now().Add(time.Second))
+	f.g.poll(t.Context())
+	assert.False(t, f.g.UnderAttack(gid), "a newer stamp is")
+}
+
+func TestGuardRestartAfterClearDoesNotRevive(t *testing.T) {
+	a, mr := newGuard(t)
+	a.warm(t, gid)
+	a.g.ForceAttackForTest(gid)
+	a.g.save(t.Context())
+	saved := a.clk.now()
+	setClear(t, mr, gid, saved.Add(5*time.Second))
+
+	b := newGuardOn(t, mr, "node-a", saved.Add(10*time.Second), false)
+	b.g.Attempt(gid, "203.0.113.1", true)
+	b.second(t)
+	assert.False(t, b.g.UnderAttack(gid), "an attack saved before the clear stays cleared")
+	assert.Equal(t, warmupSeconds-1, b.g.servers[gid].det.warm, "no 10-minute window: warm-up")
+	b.g.poll(t.Context())
+	assert.Equal(t, warmupSeconds-1, b.g.servers[gid].det.warm, "and the stamp is not applied twice")
+}
+
+func TestGuardSettingsDefaultsWhenNeverRead(t *testing.T) {
+	f, mr := newGuard(t)
+	assert.Equal(t, stage1, f.g.Settings())
+	f.g.poll(t.Context())
+	assert.Equal(t, stage1, f.g.Settings())
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.settingsMissing))
+	mr.SetError("LOADING")
+	f.g.poll(t.Context())
+	assert.Equal(t, stage1, f.g.Settings())
+	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.mitigationEnabled))
+}
+
+func TestGuardSettingsMissingKeepsLastValue(t *testing.T) {
+	f, mr := newGuard(t)
+	want := Settings{JavaMitigation: true, BedrockMitigation: false, K: 4, Floor: 7}
+	require.NoError(t, mr.Set("settings", `{"javaMitigation":true,"bedrockMitigation":false,"k":4,"floor":7}`))
+	f.g.poll(t.Context())
+	assert.Equal(t, want, f.g.Settings())
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.mitigationEnabled))
+
+	mr.Del("settings")
+	f.g.poll(t.Context())
+	assert.Equal(t, want, f.g.Settings(), "missing key: last value kept")
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.settingsMissing))
+
+	mr.SetError("LOADING")
+	f.g.poll(t.Context())
+	assert.Equal(t, want, f.g.Settings(), "store error: last value kept")
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.storeErrors.WithLabelValues("settings")))
+	mr.SetError("")
+
+	require.NoError(t, mr.Set("settings", `not json`))
+	f.g.poll(t.Context())
+	assert.Equal(t, want, f.g.Settings(), "an unreadable value: last value kept")
+}
+
+func TestGuardSettingsDriveDetection(t *testing.T) {
+	f, mr := newGuard(t)
+	require.NoError(t, mr.Set("settings", `{"javaMitigation":false,"bedrockMitigation":false,"k":6,"floor":7}`))
+	f.g.poll(t.Context())
+	f.warm(t, gid)
+	f.flood(gid, 7)
+	f.second(t)
+	assert.False(t, f.g.UnderAttack(gid), "7 is at the floor")
+	f.flood(gid, 8)
+	f.second(t)
+	assert.True(t, f.g.UnderAttack(gid))
+}
+
+func TestGuardMitigationGaugeFollowsRouter(t *testing.T) {
+	mr := miniredis.RunT(t)
+	require.NoError(t, mr.Set("settings", `{"javaMitigation":false,"bedrockMitigation":true,"k":6,"floor":5}`))
+	j := newGuardOn(t, mr, "node-a", t0, false)
+	n := newGuardOn(t, mr, "node-a", t0, true)
+	j.g.poll(t.Context())
+	n.g.poll(t.Context())
+	assert.Equal(t, 0.0, testutil.ToFloat64(j.m.mitigationEnabled))
+	assert.Equal(t, 1.0, testutil.ToFloat64(n.m.mitigationEnabled))
+}
+
+func TestGuardRunPollsAtStartAndStops(t *testing.T) {
+	f, mr := newGuard(t)
+	require.NoError(t, mr.Set("settings", `{"javaMitigation":true,"bedrockMitigation":false,"k":6,"floor":5}`))
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { f.g.Run(ctx); close(done) }()
+	assert.Eventually(t, func() bool { return f.g.Settings().JavaMitigation }, time.Second, 5*time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}
