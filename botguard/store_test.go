@@ -15,9 +15,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// newTestClient returns a client whose pool already holds a connection: a dial
+// inside a call's 20 ms budget can miss it under the gate's parallel load.
 func newTestClient(t *testing.T, addr string) *redis.Client {
 	c := redis.NewClient(&redis.Options{Addr: addr, ContextTimeoutEnabled: true})
 	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.Ping(t.Context()).Err())
 	return c
 }
 
@@ -70,7 +73,9 @@ func TestStoreKnownGoodTimesOutFailsOpen(t *testing.T) {
 				held = append(held, c)
 			}
 		}()
-		st, err := NewStore(newTestClient(t, ln.Addr().String()))
+		c := redis.NewClient(&redis.Options{Addr: ln.Addr().String(), ContextTimeoutEnabled: true})
+		t.Cleanup(func() { _ = c.Close() })
+		st, err := NewStore(c)
 		require.NoError(t, err)
 		m := NewMetrics(prometheus.NewRegistry(), "mc_router", false)
 		st.m = m
