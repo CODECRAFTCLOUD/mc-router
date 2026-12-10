@@ -659,3 +659,31 @@ func runSupervised(t *testing.T, mode, script string, staged bool) (logs, runs, 
 	b, _ := os.ReadFile(counter)
 	return buf.String(), strings.TrimSpace(string(b)), dir
 }
+
+// Right after a container start the first router has not written the pidfile yet:
+// install waits for it.
+func TestInstallWaitsForThePidfile(t *testing.T) {
+	dir := t.TempDir()
+	pidfile, result := filepath.Join(dir, "router.pid"), filepath.Join(dir, "handover.result")
+	early := filepath.Join(dir, "early.pid")
+	cmd := startUsr2(t, "usr2", early, result)
+	go func() {
+		time.Sleep(time.Second)
+		_ = os.Rename(early, pidfile)
+	}()
+	old, _, err := install(selfArgv(t)[0], filepath.Join(dir, "next"), filepath.Join(dir, "current"), pidfile, result, 5*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, cmd.Process.Pid, old)
+	require.NoError(t, cmd.Wait())
+}
+
+func TestInstallFailsWhenThePidfileNeverAppears(t *testing.T) {
+	defer func(w time.Duration) { pidfileWait = w }(pidfileWait)
+	pidfileWait = 300 * time.Millisecond
+	dir := t.TempDir()
+	t0 := time.Now()
+	_, _, err := install(selfArgv(t)[0], filepath.Join(dir, "next"), filepath.Join(dir, "current"),
+		filepath.Join(dir, "router.pid"), filepath.Join(dir, "handover.result"), 5*time.Second)
+	require.ErrorContains(t, err, "reason=no-pidfile")
+	assert.GreaterOrEqual(t, time.Since(t0), 300*time.Millisecond, "failed before the wait")
+}

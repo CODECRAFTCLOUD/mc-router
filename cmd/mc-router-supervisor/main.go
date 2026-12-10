@@ -311,6 +311,10 @@ func runInstall(args []string) int {
 	return 0
 }
 
+// pidfileWait is how long install waits for the router's pidfile, which the first
+// router writes a moment after a container start. A variable for the tests.
+var pidfileWait = 60 * time.Second
+
 // install hands the router over to from, and waits for the result the old router
 // writes when the handover ends (#1561): the old binary's timings decide how long that
 // takes, and install comes from the new image, so it cannot know them.
@@ -318,8 +322,13 @@ func install(from, to, current, pidfile, result string, wait time.Duration) (old
 	if err := copyExec(from, to); err != nil {
 		return 0, r, err
 	}
-	if old, err = readPid(pidfile); err != nil {
-		return 0, r, err
+	for deadline := time.Now().Add(pidfileWait); ; time.Sleep(250 * time.Millisecond) {
+		if old, err = readPid(pidfile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			return 0, r, fmt.Errorf("reason=no-pidfile: no router pid in %s after %v: %w", pidfile, pidfileWait, err)
+		}
 	}
 	start := time.Now()
 	if err := syscall.Kill(old, syscall.SIGUSR2); err != nil {
