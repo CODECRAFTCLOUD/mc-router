@@ -58,7 +58,7 @@ const restartDelay = time.Second
 
 // An installed binary that exits within quickExit of its start quickExits times in a
 // row counts as failing to start (spec A6, #1562): the image's binary runs instead
-// until the pod restarts.
+// until a handover brings in a router or the container restarts.
 const (
 	quickExit  = 10 * time.Second
 	quickExits = 3
@@ -78,6 +78,12 @@ func supervise(argv []string, pidfile, current string) int {
 	if err != nil {
 		log.Printf("SUPERVISOR %v", err)
 		return 127
+	}
+	// The emptyDir outlives a container restart, so a pidfile there names the previous
+	// container's router, whose pid may be live in this pid namespace: it must not stand
+	// for a router of this container.
+	if pidfile != "" {
+		_ = os.Remove(pidfile)
 	}
 	// /zd/current first, as on a restart: the emptyDir outlives a container restart, and
 	// a crash must not revert the node to the image's logic (spec A6, controller ruling)
@@ -108,10 +114,11 @@ func supervise(argv []string, pidfile, current string) int {
 	if bin != image {
 		fromCurrent[child] = time.Now()
 	}
-	mine := map[int]bool{child: true} // live routers this supervisor started
-	// the last router taken over by a handover; a pidfile left from before this container
-	// names no router of it
-	adopted, _ := readPid(pidfile)
+	// every router this supervisor started, kept for the container's life: only a pid it
+	// never started can have come by a handover (F2 re-review P1). shortcut: a handover
+	// router that reuses the pid of a dead router of ours is not adopted; needs a pid wrap.
+	mine := map[int]bool{child: true}
+	adopted := 0 // the last router taken over by a handover
 	quick, useImage := 0, false
 	code := 0
 	for {
@@ -151,7 +158,7 @@ func supervise(argv []string, pidfile, current string) int {
 			}
 			if quick >= quickExits && !useImage {
 				useImage = true
-				log.Printf("SUPERVISOR_FALLBACK binary=%s: %s exited within %v of its start %d times in a row; the image's binary runs until the pod restarts",
+				log.Printf("SUPERVISOR_FALLBACK binary=%s: %s exited within %v of its start %d times in a row; the image's binary runs until a handover or a container restart",
 					image, current, quickExit, quick)
 			}
 		}
@@ -159,11 +166,10 @@ func supervise(argv []string, pidfile, current string) int {
 		// crashes of /zd/current before it no longer count, and a fallback ends (#1562).
 		// After the count, so an exit beside the handover (EADDRINUSE) does not count;
 		// alive or not, so a reap that comes before the pidfile write is caught up later.
-		if live, err := readPid(pidfile); err == nil && live != adopted && !mine[live] {
-			adopted, quick, useImage = live, 0, false
-			log.Printf("SUPERVISOR adopted pid=%d by handover", live)
+		if named, err := readPid(pidfile); err == nil && named != adopted && !mine[named] {
+			adopted, quick, useImage = named, 0, false
+			log.Printf("SUPERVISOR adopted pid=%d by handover", named)
 		}
-		delete(mine, pid)
 		if !restart {
 			continue
 		}
