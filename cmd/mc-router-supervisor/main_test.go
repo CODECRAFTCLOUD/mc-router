@@ -687,3 +687,41 @@ func TestInstallFailsWhenThePidfileNeverAppears(t *testing.T) {
 	require.ErrorContains(t, err, "reason=no-pidfile")
 	assert.GreaterOrEqual(t, time.Since(t0), 300*time.Millisecond, "failed before the wait")
 }
+
+// Review M1: in the supervisor's restart window the pidfile still names the dead
+// router. Its ESRCH means "not yet": install waits for the next router's pid.
+func TestInstallWaitsPastADeadRouterInThePidfile(t *testing.T) {
+	dir := t.TempDir()
+	pidfile, result := filepath.Join(dir, "router.pid"), filepath.Join(dir, "handover.result")
+	dead := exec.Command(selfArgv(t)[0])
+	dead.Env = envWith("ZD_HELPER", "exit1")
+	_ = dead.Run() // exited and reaped
+	require.NoError(t, os.WriteFile(pidfile, fmt.Append(nil, dead.Process.Pid), 0o644))
+
+	early := filepath.Join(dir, "early.pid")
+	cmd := startUsr2(t, "usr2", early, result)
+	go func() {
+		time.Sleep(time.Second)
+		_ = os.Rename(early, pidfile)
+	}()
+	old, _, err := install(selfArgv(t)[0], filepath.Join(dir, "next"), filepath.Join(dir, "current"), pidfile, result, 5*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, cmd.Process.Pid, old)
+	require.NoError(t, cmd.Wait())
+}
+
+func TestInstallFailsWhenThePidfileKeepsNamingADeadRouter(t *testing.T) {
+	defer func(w time.Duration) { pidfileWait = w }(pidfileWait)
+	pidfileWait = 300 * time.Millisecond
+	dir := t.TempDir()
+	pidfile := filepath.Join(dir, "router.pid")
+	dead := exec.Command(selfArgv(t)[0])
+	dead.Env = envWith("ZD_HELPER", "exit1")
+	_ = dead.Run()
+	require.NoError(t, os.WriteFile(pidfile, fmt.Append(nil, dead.Process.Pid), 0o644))
+	t0 := time.Now()
+	_, _, err := install(selfArgv(t)[0], filepath.Join(dir, "next"), filepath.Join(dir, "current"), pidfile,
+		filepath.Join(dir, "handover.result"), 5*time.Second)
+	require.ErrorContains(t, err, "reason=no-pidfile")
+	assert.GreaterOrEqual(t, time.Since(t0), 300*time.Millisecond, "failed before the wait")
+}

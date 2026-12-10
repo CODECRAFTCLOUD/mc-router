@@ -322,17 +322,23 @@ func install(from, to, current, pidfile, result string, wait time.Duration) (old
 	if err := copyExec(from, to); err != nil {
 		return 0, r, err
 	}
+	// The pidfile is missing, or names a router that died (ESRCH), during the
+	// supervisor's restart window: wait for the next router's pid.
+	var start time.Time
 	for deadline := time.Now().Add(pidfileWait); ; time.Sleep(250 * time.Millisecond) {
 		if old, err = readPid(pidfile); err == nil {
-			break
+			start = time.Now()
+			if err = syscall.Kill(old, syscall.SIGUSR2); err == nil {
+				break
+			}
+			if !errors.Is(err, syscall.ESRCH) {
+				return old, r, fmt.Errorf("signal pid %d: %w", old, err)
+			}
+			err = fmt.Errorf("pid %d: %w", old, err)
 		}
 		if time.Now().After(deadline) {
-			return 0, r, fmt.Errorf("reason=no-pidfile: no router pid in %s after %v: %w", pidfile, pidfileWait, err)
+			return 0, r, fmt.Errorf("reason=no-pidfile: no live router pid in %s after %v: %w", pidfile, pidfileWait, err)
 		}
-	}
-	start := time.Now()
-	if err := syscall.Kill(old, syscall.SIGUSR2); err != nil {
-		return old, r, fmt.Errorf("signal pid %d: %w", old, err)
 	}
 	for ; ; time.Sleep(100 * time.Millisecond) {
 		// looked at before the result: a router writes its result and then exits. Gone
