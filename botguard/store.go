@@ -46,6 +46,13 @@ type Store struct {
 	loggedAt         atomic.Int64 // unix nanos of the last error log line
 }
 
+// NewStoreClient is the store client both routers use. It keeps two idle
+// connections, so the first call after a quiet stretch does not dial inside
+// its 20 ms budget (readiness review m10).
+func NewStoreClient(addr, password string) *redis.Client {
+	return redis.NewClient(&redis.Options{Addr: addr, Password: password, ContextTimeoutEnabled: true, MinIdleConns: 2})
+}
+
 // NewStore refuses a client without ContextTimeoutEnabled: without it go-redis
 // ignores the per-call deadline and a slow store would stall joins.
 func NewStore(c *redis.Client) (*Store, error) {

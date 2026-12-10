@@ -153,6 +153,21 @@ func TestBotJoinBedrockNoKeysLetsThrough(t *testing.T) {
 	assert.Equal(t, 1.0, testutil.ToFloat64(f.bot.Metrics.VerifyUnavailable))
 }
 
+// Readiness review m12: a join let through unverified is counted only once
+// it is really answered, not when BDS then refuses it.
+func TestBotJoinBedrockNoKeysCountedOnlyWhenAnswered(t *testing.T) {
+	f := newBotFixture(t, true)
+	f.ident.jwks.down.Store(true)
+	f.bot.Guard.ForceAttackForTest(sigServer)
+	f.backend.setAnswer(func(int32) string { return "" }) // the status applies only with an answer set
+	f.backend.setStatus(func(int32) int { return http.StatusInternalServerError })
+	addr := f.serve(t, 19132)
+	resp, _ := sigDo(t, addr, sigReq{body: f.validOffer(t)})
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode, "BDS refused the offer")
+	assert.Equal(t, 0.0, testutil.ToFloat64(f.bot.Metrics.VerifyUnavailable))
+}
+
 func TestBotJoinBedrockMitigationOffNoVerify(t *testing.T) {
 	f := newBotFixture(t, false)
 	f.bot.Guard.ForceAttackForTest(sigServer)

@@ -92,8 +92,10 @@ func TestMetricsStoreDownLabelSwapsSeries(t *testing.T) {
 		series(t, f.reg, "mc_router_bot_attack_active"), "the old series is deleted")
 
 	mr.SetError("")
-	f.g.save(t.Context())
-	f.second(t)
+	for range storeUpAfter {
+		f.g.save(t.Context())
+		f.second(t)
+	}
 	assert.Equal(t, []map[string]string{{"server_id": gid, "store_down": "false"}},
 		series(t, f.reg, "mc_router_bot_attack_active"))
 }

@@ -376,10 +376,57 @@ func TestGuardStoreDownNeedsAWholeSecondOfFailures(t *testing.T) {
 	f.second(t)
 	assert.Equal(t, "true", label(), "a second with no call keeps the last value")
 
-	mr.SetError("")
-	_, _ = f.g.st.KnownGood(t.Context(), "1.2.3.4")
+	for range storeUpAfter {
+		mr.SetError("")
+		_, _ = f.g.st.KnownGood(t.Context(), "1.2.3.4")
+		f.second(t)
+	}
+	assert.Equal(t, "false", label(), "up again after %d answered seconds in a row", storeUpAfter)
+}
+
+// Readiness review m7: in a partial outage the label must not flip every
+// second. It goes down on a second of failures only, and comes back up only
+// after storeUpAfter answered seconds in a row.
+func TestGuardStoreDownLabelDoesNotFlap(t *testing.T) {
+	f, mr := newGuard(t)
+	f.warm(t, gid)
+	f.g.ForceAttackForTest(gid)
+	label := func() string { return series(t, f.reg, "mc_router_bot_attack_active")[0]["store_down"] }
+	call := func(e string) {
+		mr.SetError(e)
+		_, _ = f.g.st.KnownGood(t.Context(), "1.2.3.4")
+	}
+
+	for i := range 5 { // fail, answer, fail, answer, fail
+		if i%2 == 0 {
+			call("LOADING")
+		} else {
+			call("")
+		}
+		f.second(t)
+		assert.Equal(t, "true", label(), "second %d of an alternating outage", i)
+	}
+	for i := range storeUpAfter - 1 {
+		call("")
+		f.second(t)
+		assert.Equal(t, "true", label(), "answered second %d", i+1)
+	}
+	f.second(t) // a second with no call neither counts nor resets the run
+	assert.Equal(t, "true", label())
+	call("")
 	f.second(t)
 	assert.Equal(t, "false", label())
+}
+
+// Readiness review m8: a forgotten server's tombstone is pruned after a day.
+func TestGuardPrunesTombstonesAfterADay(t *testing.T) {
+	f, _ := newGuard(t)
+	f.g.Forget(gid)
+	f.clk.advance(goneTTL - time.Second)
+	f.second(t)
+	assert.Contains(t, f.g.gone, gid, "kept for a day")
+	f.second(t)
+	assert.NotContains(t, f.g.gone, gid, "pruned after a day")
 }
 
 func TestGuardRetriesAFailedRestore(t *testing.T) {

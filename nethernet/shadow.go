@@ -144,7 +144,7 @@ func (j *join) verifyUnderAttack(ctx context.Context, offer []byte, id string) b
 	}
 	switch {
 	case errors.Is(err, ErrNoSigningKeys): // Ruling 6: fail open, alerted on
-		j.unverified = true // counted by serve once the join is really let through
+		j.unverified = true // counted by answer once the join is really let through
 		return true
 	case err != nil:
 		logrus.WithError(err).WithField("serverId", id).Debug("nethernet: join refused under a bot attack")

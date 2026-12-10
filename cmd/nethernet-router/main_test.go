@@ -300,7 +300,8 @@ func TestBotJoinOnWithStoreAddr(t *testing.T) {
 
 // Review M8: the CLI defaults obey the same ranges as the settings key.
 func TestConfigRejectsBotKAndFloorOutOfRange(t *testing.T) {
-	base := []string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t"}
+	base := []string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t",
+		"--bot-store-addr", "127.0.0.1:1", "--node-name", "worker-1"}
 	for _, args := range [][]string{
 		{"--bot-k", "1.9"}, {"--bot-k", "20.1"}, {"--bot-floor", "0"}, {"--bot-floor", "101"},
 	} {
@@ -317,6 +318,15 @@ func TestConfigRejectsBotKAndFloorOutOfRange(t *testing.T) {
 
 // A NaN k fails every comparison, so the bounds are written to refuse it.
 func TestConfigRefusesNaNBotK(t *testing.T) {
-	_, err := parseConfig([]string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t", "--bot-k", "NaN"})
+	_, err := parseConfig([]string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t",
+		"--bot-store-addr", "127.0.0.1:1", "--node-name", "worker-1", "--bot-k", "NaN"})
 	assert.Error(t, err)
+}
+
+// Readiness review m13: as on mc-router, k and the floor are checked only when
+// bot-join protection is on, so a feature that is off never stops the router.
+func TestConfigIgnoresBotKAndFloorWithoutStore(t *testing.T) {
+	_, err := parseConfig([]string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t",
+		"--bot-k", "NaN", "--bot-floor", "0"})
+	assert.NoError(t, err)
 }

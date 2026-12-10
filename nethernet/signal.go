@@ -410,9 +410,7 @@ func (j *join) serve(ctx context.Context) {
 		if _, ok := j.wake(ctx, req, body, b); !ok {
 			return
 		}
-		checked = true // the wake path verified the player
-	} else if j.unverified {
-		s.o.Bot.Metrics.VerifyUnavailable.Inc() // only awake joins pass unverified: the wake path refuses them
+		checked, j.unverified = true, false // the wake path verified the player
 	}
 	// Legacy joins are never shadowed: they reach any router pod while their UDP
 	// binds on the active one, so their bound label would be wrong (review I1(a)).
@@ -687,6 +685,9 @@ func (j *join) answer(ctx context.Context, req *http.Request, offer []byte, shad
 			_, err := s.o.Identity.Verify(ctx, string(offer))
 			s.o.Relay.setShadow(pair, shadowResult(err))
 		})
+	}
+	if j.unverified { // counted once really let through (readiness review m12); only awake joins get here unverified
+		s.o.Bot.Metrics.VerifyUnavailable.Inc()
 	}
 	j.reply(http.StatusOK, resp.Header, []byte(rewritten), "answered")
 }

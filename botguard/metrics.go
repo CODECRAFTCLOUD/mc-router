@@ -47,7 +47,7 @@ func NewMetrics(reg prometheus.Registerer, prefix string, nethernet bool) *Metri
 	m := &Metrics{
 		nethernet: nethernet,
 		attackActive: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: prefix, Name: "bot_attack_active",
-			Help: "1 while the server is under a bot-join attack on this replica; store_down is the router state store's live state."},
+			Help: "1 while the server is under a bot-join attack on this replica; store_down is the router state store's state, down at once and up after 3 answered seconds in a row."},
 			[]string{"server_id", "store_down"}),
 		attackStartedStoreDown: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: prefix, Name: "bot_attack_started_store_down",
 			Help: "1 when the current attack started while the router state store was down; fixed for the episode."}, sid),
