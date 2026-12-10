@@ -198,3 +198,15 @@ func TestHalfCloseFlagsCarried(t *testing.T) {
 		p.Close()
 	}
 }
+
+func TestTakenRoundTrip(t *testing.T) {
+	a, b := connPair(t)
+	require.NoError(t, b.SendTaken(42))
+	n, err := a.RecvTaken()
+	require.NoError(t, err)
+	assert.Equal(t, 42, n)
+
+	require.NoError(t, b.SendDone(Done{}))
+	_, err = a.RecvTaken()
+	assert.Error(t, err, "a done is not a receipt")
+}

@@ -730,3 +730,56 @@ func TestGuardRetryTickKeepsALapsedAttackLapsed(t *testing.T) {
 	b.second(t)
 	assert.False(t, b.g.UnderAttack(gid), "a lapsed attack stays lapsed after the retry tick")
 }
+
+func TestGuardSaveNowWritesStateAndReportsAFailedWrite(t *testing.T) {
+	f, mr := newGuard(t)
+	f.warm(t, gid)
+	require.NoError(t, f.g.SaveNow(t.Context()))
+	assert.True(t, mr.Exists("state:mc-router:node-a:"+gid))
+
+	mr.SetError("store down")
+	assert.Error(t, f.g.SaveNow(t.Context()))
+}
+
+// A process taking over in a handover reloads before it accepts: the attack the old
+// process saved holds before the first join, and the settings key is read again.
+func TestGuardReloadRestoresSavedStateBeforeAnyJoin(t *testing.T) {
+	a, mr := newGuard(t)
+	a.warm(t, gid)
+	a.flood(gid, 20)
+	a.second(t)
+	require.True(t, a.g.UnderAttack(gid))
+	require.NoError(t, a.g.SaveNow(t.Context()))
+	require.NoError(t, mr.Set("settings", `{"javaMitigation":true,"k":7,"floor":9}`))
+
+	b := newGuardOn(t, mr, "node-a", a.clk.now().Add(time.Second), false)
+	b.g.Track(gid)
+	b.g.Track("srv-never-joined")
+	require.False(t, b.g.UnderAttack(gid))
+	require.NoError(t, b.g.Reload(t.Context()))
+	assert.True(t, b.g.UnderAttack(gid), "the saved attack holds before the first join")
+	assert.Equal(t, Settings{JavaMitigation: true, K: 7, Floor: 9}, b.g.Settings())
+	assert.NotContains(t, b.g.servers, "srv-never-joined", "no detector for a server with nothing saved")
+
+	mr.SetError("store down")
+	assert.Error(t, b.g.Reload(t.Context()))
+}
+
+// A failed first poll counts as loaded: a store outage must not block a handover.
+func TestGuardSettingsLoadedAfterTheFirstPoll(t *testing.T) {
+	f, mr := newGuard(t)
+	mr.SetError("store down")
+	select {
+	case <-f.g.SettingsLoaded():
+		t.Fatal("loaded before Run polled")
+	default:
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go f.g.Run(ctx)
+	select {
+	case <-f.g.SettingsLoaded():
+	case <-time.After(5 * time.Second):
+		t.Fatal("SettingsLoaded did not close after the first poll")
+	}
+}

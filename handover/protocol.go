@@ -37,6 +37,7 @@ const (
 	KindReady     = "ready"
 	KindListeners = "listeners"
 	KindSessions  = "sessions"
+	KindTaken     = "taken"
 	KindDone      = "done"
 )
 
@@ -84,6 +85,7 @@ type message struct {
 	Names    []string      `json:"names,omitempty"`
 	Sessions []sessionMeta `json:"sessions,omitempty"`
 	More     bool          `json:"more,omitempty"` // another sessions message of the same batch follows
+	Taken    int           `json:"taken,omitempty"`
 	Done     *Done         `json:"done,omitempty"`
 }
 
@@ -209,6 +211,16 @@ func (c *Conn) RecvSessions() ([]server.PausedSession, error) {
 			return out, nil
 		}
 	}
+}
+
+// SendTaken is the new process's receipt for a batch of n sessions. It sends it
+// before it adopts them: once the receipt is in the socket the sessions are its own,
+// and without one the old process may take them back without a byte relayed twice.
+func (c *Conn) SendTaken(n int) error { return c.send(message{Kind: KindTaken, Taken: n}, nil) }
+
+func (c *Conn) RecvTaken() (int, error) {
+	m, _, err := c.recv(KindTaken)
+	return m.Taken, err
 }
 
 func (c *Conn) SendDone(d Done) error { return c.send(message{Kind: KindDone, Done: &d}, nil) }

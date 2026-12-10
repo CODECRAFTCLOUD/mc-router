@@ -52,6 +52,17 @@ type K8sWatcher struct {
 	mappings      map[string]string
 	routesHandler RoutesHandler
 	clientset     *kubernetes.Clientset
+	synced        []cache.InformerSynced
+}
+
+// HasSynced reports whether the informers' first lists have been delivered.
+func (w *K8sWatcher) HasSynced() bool {
+	for _, synced := range w.synced {
+		if !synced() {
+			return false
+		}
+	}
+	return true
 }
 
 func NewK8sWatcherInCluster() (*K8sWatcher, error) {
@@ -115,6 +126,7 @@ func (w *K8sWatcher) Start(ctx context.Context, handler RoutesHandler) error {
 	})
 	logrus.Debug("Starting service informer")
 	go serviceController.RunWithContext(ctx)
+	w.synced = append(w.synced, serviceController.HasSynced)
 
 	w.mappings = make(map[string]string)
 	if w.autoScaleUp || w.autoScaleDown {
@@ -135,6 +147,7 @@ func (w *K8sWatcher) Start(ctx context.Context, handler RoutesHandler) error {
 
 		logrus.Debug("Starting stateful set informer")
 		go statefulSetController.RunWithContext(ctx)
+		w.synced = append(w.synced, statefulSetController.HasSynced)
 	}
 
 	logrus.Info("Monitoring Kubernetes for Minecraft services")

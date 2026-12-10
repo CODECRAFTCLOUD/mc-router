@@ -3,6 +3,7 @@ package botguard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,6 +88,9 @@ type Guard struct {
 	// outage does not flip it every second (readiness review m7).
 	labelDown bool
 	upRun     int
+
+	loaded     chan struct{} // closed once Run's first settings poll has returned
+	loadedOnce sync.Once
 }
 
 // New panics when cfg.Node is empty: every replica would then share one state
@@ -100,15 +104,20 @@ func New(cfg Config, st *Store, m *Metrics) *Guard {
 	}
 	st.m = m
 	g := &Guard{cfg: cfg, st: st, m: m, servers: map[string]*server{}, gone: map[string]time.Time{},
-		routed: map[string]*routedServer{}, settings: cfg.Defaults}
+		routed: map[string]*routedServer{}, settings: cfg.Defaults, loaded: make(chan struct{})}
 	g.setMitigationGauge(cfg.Defaults)
 	return g
 }
+
+// SettingsLoaded is closed once Run's first settings poll has returned, read or not:
+// a store outage must not hold a start (or a handover) back; the defaults apply.
+func (g *Guard) SettingsLoaded() <-chan struct{} { return g.loaded }
 
 // Run ticks the detector every second, saves its state every 10 s and polls
 // settings and admin clears every 30 s, until ctx is done.
 func (g *Guard) Run(ctx context.Context) {
 	g.poll(ctx)
+	g.loadedOnce.Do(func() { close(g.loaded) })
 	tick, save, poll := time.NewTicker(time.Second), time.NewTicker(saveEvery), time.NewTicker(pollEvery)
 	defer tick.Stop()
 	defer save.Stop()
@@ -364,8 +373,8 @@ func applyClearLocked(sv *server, v any) {
 // save writes each server's state and, for a local attack, the shared
 // attack key; then it reads the shared attack key of every server it has a
 // detector for or a route to, with the clear stamp of those it has no
-// detector for, in one MGET.
-func (g *Guard) save(ctx context.Context) {
+// detector for, in one MGET. It returns the error of a failed write.
+func (g *Guard) save(ctx context.Context) error {
 	now := g.cfg.Now().UnixMilli()
 	kv, attacks := map[string][]byte{}, map[string][]byte{}
 	var ids []string
@@ -388,11 +397,12 @@ func (g *Guard) save(ctx context.Context) {
 		kv[g.stateKey(id)] = b
 	}
 	g.mu.Unlock()
+	var werr error
 	if len(kv) > 0 {
-		_ = g.st.setAll(ctx, "save", kv, stateTTL)
+		werr = g.st.setAll(ctx, "save", kv, stateTTL)
 	}
 	if len(attacks) > 0 {
-		_ = g.st.setAll(ctx, "shared_attack_write", attacks, sharedAttackTTL)
+		werr = errors.Join(werr, g.st.setAll(ctx, "shared_attack_write", attacks, sharedAttackTTL))
 	}
 	g.mu.Lock()
 	var routedOnly []string // routed ids with no ready detector entry
@@ -403,7 +413,7 @@ func (g *Guard) save(ctx context.Context) {
 	}
 	g.mu.Unlock()
 	if len(ids)+len(routedOnly) == 0 {
-		return
+		return werr
 	}
 	keys := make([]string, 0, len(ids)+2*len(routedOnly))
 	for _, id := range ids {
@@ -442,6 +452,48 @@ func (g *Guard) save(ctx context.Context) {
 		}
 		r.since = g.otherStart(at(j))
 	}
+	return werr
+}
+
+// SaveNow runs the save cycle at once and returns a failed write. A handover calls
+// it before it gives its listeners away, so the next process restores this state.
+func (g *Guard) SaveNow(ctx context.Context) error { return g.save(ctx) }
+
+// Reload is for a process taking over in a handover, before it accepts: it reads the
+// settings key again, restores every routed server this node saved state for (the
+// state the old process saved with SaveNow), and reads the shared attacks. A server
+// with nothing saved keeps the lazy restore on its first join.
+func (g *Guard) Reload(ctx context.Context) error {
+	if err := g.poll(ctx); err != nil {
+		return err
+	}
+	g.mu.Lock()
+	var ids []string
+	for id := range g.routed {
+		if _, ok := g.servers[id]; !ok {
+			ids = append(ids, id)
+		}
+	}
+	g.mu.Unlock()
+	if len(ids) > 0 {
+		keys := make([]string, len(ids))
+		for i, id := range ids {
+			keys[i] = g.stateKey(id)
+		}
+		vs, err := g.st.mget(ctx, "restore", keys)
+		if err != nil {
+			return err
+		}
+		g.mu.Lock()
+		for i, id := range ids {
+			if _, saved := vs[i].(string); saved && g.routed[id] != nil {
+				g.serverLocked(id)
+			}
+		}
+		g.mu.Unlock()
+	}
+	g.restorePending(ctx, g.cfg.Now())
+	return g.save(ctx)
 }
 
 // otherStart reads an attack:<router>:<id> value, "<since>:<node>", and returns
@@ -482,9 +534,11 @@ func (g *Guard) SaveForTest(ctx context.Context) {
 }
 
 // poll reads the settings key and the admin-clear stamps of known servers.
-// A missing key or a store error keeps the last settings read.
-func (g *Guard) poll(ctx context.Context) {
+// A missing key or a store error keeps the last settings read. It returns the
+// error of the settings read.
+func (g *Guard) poll(ctx context.Context) error {
 	b, found, err := g.st.get(ctx, "settings", "settings")
+	readErr := err
 	g.mu.Lock()
 	switch {
 	case err != nil:
@@ -507,7 +561,7 @@ func (g *Guard) poll(ctx context.Context) {
 	}
 	g.mu.Unlock()
 	if len(ids) == 0 {
-		return
+		return readErr
 	}
 
 	keys := make([]string, len(ids))
@@ -516,7 +570,7 @@ func (g *Guard) poll(ctx context.Context) {
 	}
 	vs, err := g.st.mget(ctx, "clear", keys)
 	if err != nil {
-		return
+		return readErr
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -525,6 +579,7 @@ func (g *Guard) poll(ctx context.Context) {
 			applyClearLocked(sv, vs[i])
 		}
 	}
+	return readErr
 }
 
 func (g *Guard) setMitigationGauge(s Settings) {

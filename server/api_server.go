@@ -3,10 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"expvar"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"syscall"
 
 	"github.com/gorilla/mux"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -21,11 +24,24 @@ type ApiServer struct {
 	configLoader  *RoutesConfigLoader
 	webhookScaler *WebhookScaler
 	addr          string
+	ln            net.Listener
+	srv           *http.Server
 }
 
 // StartApiServer starts the REST API server. It will listen on apiBinding's host:port utilizing the
 // given routes to retrieve routes, configLoader to save routes, and scaler to scale routes via a WebhookScaler.
 func StartApiServer(ctx context.Context, apiBinding string, routes IRoutes, configLoader *RoutesConfigLoader, webhookScaler *WebhookScaler) (*ApiServer, error) {
+	ln, err := net.Listen("tcp", apiBinding)
+	if err != nil {
+		logrus.WithError(err).Error("API server failed to start")
+		return nil, fmt.Errorf("failed to start API server: %w", err)
+	}
+	return StartApiServerOn(ctx, ln, routes, configLoader, webhookScaler)
+}
+
+// StartApiServerOn is StartApiServer on a listener the caller already has, such as
+// one inherited in a handover.
+func StartApiServerOn(ctx context.Context, ln net.Listener, routes IRoutes, configLoader *RoutesConfigLoader, webhookScaler *WebhookScaler) (*ApiServer, error) {
 	api := &ApiServer{ctx: ctx, routes: routes, configLoader: configLoader, webhookScaler: webhookScaler}
 
 	var apiRoutes = mux.NewRouter()
@@ -35,15 +51,11 @@ func StartApiServer(ctx context.Context, apiBinding string, routes IRoutes, conf
 
 	apiRoutes.Path("/metrics").Handler(promhttp.Handler())
 
-	ln, err := net.Listen("tcp", apiBinding)
-	if err != nil {
-		logrus.WithError(err).Error("API server failed to start")
-		return nil, fmt.Errorf("failed to start API server: %w", err)
-	}
-	api.addr = ln.Addr().String()
+	api.ln, api.addr = ln, ln.Addr().String()
 
-	server := &http.Server{Addr: apiBinding, Handler: apiRoutes}
+	server := &http.Server{Addr: api.addr, Handler: apiRoutes}
 	server.BaseContext = func(_ net.Listener) context.Context { return ctx }
+	api.srv = server
 
 	context.AfterFunc(ctx, func() {
 		_ = server.Shutdown(ctx)
@@ -52,13 +64,26 @@ func StartApiServer(ctx context.Context, apiBinding string, routes IRoutes, conf
 	go func() {
 		logrus.WithField("binding", api.addr).Info("Serving API requests")
 
-		logrus.WithError(
-			server.Serve(ln),
-		).Error("API server failed")
+		if err := server.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			logrus.WithError(err).Error("API server failed")
+		}
 	}()
 
 	return api, nil
 }
+
+// ListenerFile duplicates the API listener's socket, for a handover.
+func (a *ApiServer) ListenerFile() (*os.File, error) {
+	sc, ok := a.ln.(syscall.Conn)
+	if !ok {
+		return nil, fmt.Errorf("API listener %T has no fd", a.ln)
+	}
+	return dupFile(sc, "api")
+}
+
+// Shutdown stops serving: it closes this process's listener and waits for the
+// requests in flight. A dup taken with ListenerFile keeps the socket open.
+func (a *ApiServer) Shutdown(ctx context.Context) error { return a.srv.Shutdown(ctx) }
 
 func (a *ApiServer) GetAddr() string {
 	return a.addr

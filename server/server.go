@@ -11,6 +11,7 @@ import (
 	"github.com/itzg/mc-router/botguard"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
+	"k8s.io/client-go/tools/cache"
 )
 
 type Server struct {
@@ -21,9 +22,24 @@ type Server struct {
 	doneChan           chan struct{}
 	routesConfigLoader *RoutesConfigLoader
 	routes             IRoutes
+	webhookScaler      *WebhookScaler
+	guard              *botguard.Guard // nil: bot-join protection off
+	api                *ApiServer      // nil until the API serves
+	ready              <-chan struct{}
 }
 
 func NewServer(ctx context.Context, config *Config) (*Server, error) {
+	return newServer(ctx, config, false)
+}
+
+// NewServerForHandover is NewServer for a process that takes over in a handover: it
+// starts the informers and the bot guard but binds nothing. Its listeners come from
+// the old process: UseInheritedListener for the game port, then Run, and ServeApi.
+func NewServerForHandover(ctx context.Context, config *Config) (*Server, error) {
+	return newServer(ctx, config, true)
+}
+
+func newServer(ctx context.Context, config *Config, handover bool) (*Server, error) {
 	if config.DynamicProxyProtocol && (config.ReceiveProxyProtocol || config.UseProxyProtocol) {
 		return nil, fmt.Errorf("--dynamic-proxy-protocol cannot be combined with --receive-proxy-protocol or --use-proxy-protocol")
 	}
@@ -175,8 +191,9 @@ func NewServer(ctx context.Context, config *Config) (*Server, error) {
 		}
 	}
 
-	if config.ApiBinding != "" {
-		_, err := StartApiServer(ctx, config.ApiBinding, routes, routesConfigLoader, webhookScaler)
+	var api *ApiServer
+	if config.ApiBinding != "" && !handover {
+		api, err = StartApiServer(ctx, config.ApiBinding, routes, routesConfigLoader, webhookScaler)
 		if err != nil {
 			return nil, fmt.Errorf("could not start API server: %w", err)
 		}
@@ -232,6 +249,17 @@ func NewServer(ctx context.Context, config *Config) (*Server, error) {
 		}
 	}
 
+	var synced []cache.InformerSynced
+	for _, watcher := range routeWatchers {
+		if w, ok := watcher.(interface{ HasSynced() bool }); ok {
+			synced = append(synced, w.HasSynced)
+		}
+	}
+	var settingsLoaded <-chan struct{}
+	if botGuard != nil {
+		settingsLoaded = botGuard.SettingsLoaded()
+	}
+
 	routes.SimplifySRV(config.SimplifySRV)
 
 	err = metricsBuilder.Start(ctx)
@@ -245,9 +273,63 @@ func NewServer(ctx context.Context, config *Config) (*Server, error) {
 		connector:          connector,
 		routes:             routes,
 		routesConfigLoader: routesConfigLoader,
+		webhookScaler:      webhookScaler,
+		guard:              botGuard,
+		api:                api,
+		ready:              waitReady(ctx, synced, settingsLoaded),
 		reloadConfigChan:   make(chan struct{}),
 		doneChan:           make(chan struct{}),
 	}, nil
+}
+
+// waitReady returns a channel closed once every informer has synced and the bot
+// settings (when settingsLoaded is not nil) have loaded.
+func waitReady(ctx context.Context, synced []cache.InformerSynced, settingsLoaded <-chan struct{}) <-chan struct{} {
+	ready := make(chan struct{})
+	go func() {
+		if !cache.WaitForCacheSync(ctx.Done(), synced...) {
+			return
+		}
+		if settingsLoaded != nil {
+			select {
+			case <-settingsLoaded:
+			case <-ctx.Done():
+				return
+			}
+		}
+		close(ready)
+	}()
+	return ready
+}
+
+// Ready is closed once the route informers, the StatefulSet informer and the bot
+// settings have loaded: before then a wake kicks the player and starts nothing.
+func (s *Server) Ready() <-chan struct{} { return s.ready }
+
+// Connector is the game connection handler, for a handover.
+func (s *Server) Connector() *Connector { return s.connector }
+
+// Guard is the bot-join guard; nil when the protection is off.
+func (s *Server) Guard() *botguard.Guard { return s.guard }
+
+// Api is the API server; nil when there is none or it is not serving yet.
+func (s *Server) Api() *ApiServer { return s.api }
+
+// ServeApi serves the API on the listener socket f, such as one handed over, and
+// closes f. A handover also uses it to bring the API back after an abort.
+func (s *Server) ServeApi(f *os.File) error {
+	defer f.Close()
+	ln, err := net.FileListener(f)
+	if err != nil {
+		return err
+	}
+	api, err := StartApiServerOn(s.ctx, ln, s.routes, s.routesConfigLoader, s.webhookScaler)
+	if err != nil {
+		_ = ln.Close()
+		return err
+	}
+	s.api = api
+	return nil
 }
 
 // ReloadConfig indicates that an external request, such as a SIGHUP,
