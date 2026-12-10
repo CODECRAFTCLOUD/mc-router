@@ -40,7 +40,11 @@ zero.
   is `1`, and it throttled the accept loop itself.
 - `-conn-rate-limit-per-ip` (env `CONN_RATE_LIMIT_PER_IP`) is new. It limits new connections per second from one
   source IP, bursting to 4×, default `5`.
-- In both, `0` turns the limit off.
+- In both, `0` turns the limit off, but only while the store has no value for it.
+- With `-bot-store-addr` (env `BOT_STORE_ADDR`), the store's `settings` key overrides both flags at runtime, read every 30 s:
+  `connRateLimit` (50 to 100000 per second) and `connRateLimitPerIp` (2 to 1000 per second). A field that is absent
+  takes the flag value. A field out of bounds also takes the flag value, and is counted in
+  `mc_router_settings_rejected_total{field}`. Within the bounds, the store can never turn a limit off.
 
 **Backend dial timeout.** `-backend-dial-timeout` (env `BACKEND_DIAL_TIMEOUT`, default `2s`) bounds the TCP dial to a
 backend. A scaled-to-zero Service gets its asleep MOTD or scale-up fallback after this long, not after the operating

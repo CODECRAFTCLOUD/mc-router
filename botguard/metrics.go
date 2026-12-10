@@ -67,7 +67,7 @@ func NewMetrics(reg prometheus.Registerer, prefix string, nethernet bool) *Metri
 		settingsMissing: prometheus.NewCounter(prometheus.CounterOpts{Namespace: prefix, Name: "settings_missing_total",
 			Help: "Settings polls that found no settings key while the store answered."}),
 		settingsRejected: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "settings_rejected_total",
-			Help: "Settings polls that read a field outside its bounds; the field took its flag value."}, []string{"field"}),
+			Help: "Settings polls that read connRateLimit or connRateLimitPerIp outside its bounds; the field took its flag value."}, []string{"field"}),
 		JoinAttempts: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "join_attempts_total",
 			Help: "Join attempts by known-good or unknown source."}, join),
 		KnownGoodAdded: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "known_good_added_total",
