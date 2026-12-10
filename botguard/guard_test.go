@@ -435,3 +435,97 @@ func TestGuardNewRefusesEmptyNode(t *testing.T) {
 		New(Config{Router: "mc-router", Defaults: stage1}, st, NewMetrics(prometheus.NewRegistry(), "mc_router", false))
 	})
 }
+
+const sharedKey = "attack:mc-router:" + gid
+
+// sharedReplica is replica B: it routes gid, is past the restore read and has
+// no attack of its own.
+func sharedReplica(t *testing.T, mr *miniredis.Miniredis, at time.Time) *guardFixture {
+	b := newGuardOn(t, mr, "node-b", at, false)
+	b.g.Attempt(gid, "203.0.113.1", true)
+	b.second(t)
+	return b
+}
+
+func TestGuardSharedAttackFollowsAnotherReplica(t *testing.T) {
+	a, mr := newGuard(t)
+	a.warm(t, gid)
+	a.flood(gid, 20)
+	a.second(t)
+	require.True(t, a.g.UnderAttack(gid))
+	a.g.save(t.Context())
+	require.True(t, mr.Exists(sharedKey))
+	assert.Equal(t, 30*time.Second, mr.TTL(sharedKey))
+	v, _ := mr.Get(sharedKey)
+	assert.Equal(t, strconv.FormatInt(a.g.servers[gid].det.since.UnixMilli(), 10), v, "the attack's start, unix ms")
+
+	b := sharedReplica(t, mr, a.clk.now())
+	require.False(t, b.g.UnderAttack(gid))
+	b.g.save(t.Context())
+	assert.True(t, b.g.UnderAttack(gid), "B follows A on its next save cycle")
+	b.second(t)
+	assert.True(t, b.g.UnderAttack(gid))
+	assert.Equal(t, 0.0, testutil.ToFloat64(b.m.attackSeconds.WithLabelValues(gid)), "B reports no attack of its own")
+	assertGauge(t, 0, b.m.attackActive.WithLabelValues(gid, "false"))
+	assertGauge(t, 0, b.m.attackStartedStoreDown.WithLabelValues(gid))
+	assert.False(t, mr.Exists("attack:mc-router:other"))
+}
+
+func TestGuardSharedAttackNotNewerThanClearIsIgnored(t *testing.T) {
+	mr := miniredis.RunT(t)
+	b := sharedReplica(t, mr, t0)
+	setClear(t, mr, gid, t0)
+	b.g.poll(t.Context())
+	for _, start := range []time.Time{t0, t0.Add(-time.Second)} {
+		require.NoError(t, mr.Set(sharedKey, strconv.FormatInt(start.UnixMilli(), 10)))
+		b.g.save(t.Context())
+		assert.False(t, b.g.UnderAttack(gid), "an attack started at %v, cleared at %v", start, t0)
+	}
+	require.NoError(t, mr.Set(sharedKey, strconv.FormatInt(t0.Add(time.Millisecond).UnixMilli(), 10)))
+	b.g.save(t.Context())
+	assert.True(t, b.g.UnderAttack(gid), "an attack started after the clear")
+}
+
+func TestGuardSharedAttackStoreErrorFailsOpen(t *testing.T) {
+	mr := miniredis.RunT(t)
+	b := sharedReplica(t, mr, t0)
+	require.NoError(t, mr.Set(sharedKey, strconv.FormatInt(t0.UnixMilli(), 10)))
+	b.g.save(t.Context())
+	require.True(t, b.g.UnderAttack(gid))
+	mr.SetError("LOADING")
+	b.g.save(t.Context())
+	assert.False(t, b.g.UnderAttack(gid), "an unreadable key counts as not under attack")
+}
+
+func TestGuardSharedAttackLapsesAfterLocalAttackEnds(t *testing.T) {
+	a, mr := newGuard(t)
+	a.warm(t, gid)
+	a.g.ForceAttackForTest(gid)
+	a.g.save(t.Context())
+	b := sharedReplica(t, mr, a.clk.now())
+	b.g.save(t.Context())
+	require.True(t, b.g.UnderAttack(gid))
+
+	for range attackEndQuietSeconds {
+		a.second(t)
+	}
+	require.False(t, a.g.UnderAttack(gid))
+	mr.FastForward(20 * time.Second)
+	a.g.save(t.Context())
+	assert.False(t, a.g.UnderAttack(gid), "A's own key does not keep A under attack")
+	mr.FastForward(10 * time.Second)
+	assert.False(t, mr.Exists(sharedKey), "A stopped writing, so the key lapsed 30 s after its last write")
+	b.g.save(t.Context())
+	assert.False(t, b.g.UnderAttack(gid))
+}
+
+func TestGuardClearResetsSharedAttackAtOnce(t *testing.T) {
+	mr := miniredis.RunT(t)
+	b := sharedReplica(t, mr, t0)
+	require.NoError(t, mr.Set(sharedKey, strconv.FormatInt(t0.UnixMilli(), 10)))
+	b.g.save(t.Context())
+	require.True(t, b.g.UnderAttack(gid))
+	setClear(t, mr, gid, t0.Add(time.Second))
+	b.g.poll(t.Context())
+	assert.False(t, b.g.UnderAttack(gid), "the clear applies before the next save cycle")
+}

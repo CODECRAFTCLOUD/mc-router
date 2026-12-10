@@ -120,11 +120,12 @@ func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend) (checked
 		}
 		bot.Guard.Attempt(id, key, known)
 	}
-	// shortcut: the attack state is per replica and the legacy -nn-legacy
-	// Services (externalTrafficPolicy Cluster) spread legacy joins over every
-	// router pod, so a legacy join landing on a pod other than the active one
-	// sees no attack and skips this check (review I1(b), accepted limit); share
-	// the attack flag across replicas if legacy traffic matters in stage 2.
+	// UnderAttack includes the attack shared through the store, so a legacy join
+	// (spread over every router pod by the -nn-legacy Services) is checked on any
+	// pod, within about 10 s of the attack starting elsewhere.
+	// shortcut: the shared key is read only for servers this pod has seen a
+	// host-entrance attempt for; a pod that only ever got legacy joins for a
+	// server does not read it. Read it for every routed server if that matters.
 	if !bot.Guard.Settings().BedrockMitigation || !bot.Guard.UnderAttack(id) {
 		return false, true
 	}

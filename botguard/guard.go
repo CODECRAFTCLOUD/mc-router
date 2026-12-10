@@ -14,6 +14,7 @@ const (
 	saveEvery          = 10 * time.Second
 	pollEvery          = 30 * time.Second
 	restoreAttackUnder = 60 * time.Second
+	sharedAttackTTL    = 30 * time.Second // attack:<router>:<id>, rewritten every save while the local attack lasts
 )
 
 // Settings are the runtime settings, JSON in the store key "settings"; the
@@ -55,6 +56,7 @@ type server struct {
 	downLabel   string              // store_down label of the live bot_attack_active series
 	startedDown bool                // the current attack started while the store was down
 	retry       bool                // the restore read failed: retry it each tick until the start warm-up ends
+	shared      bool                // another replica's attack:<router>:<id> is newer than cleared
 }
 
 // Guard runs the join-flood detector for every server routed by one router
@@ -141,11 +143,13 @@ func (g *Guard) Track(serverID string) {
 	g.mu.Unlock()
 }
 
+// UnderAttack is the local attack or the shared one (another replica's
+// attack:<router>:<id>, read on the save cycle).
 func (g *Guard) UnderAttack(serverID string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	sv, ok := g.servers[serverID]
-	return ok && sv.det.attack
+	return ok && (sv.det.attack || sv.shared)
 }
 
 func (g *Guard) Settings() Settings {
@@ -189,6 +193,10 @@ func (g *Guard) serverLocked(id string) *server {
 
 func (g *Guard) stateKey(id string) string {
 	return "state:" + g.cfg.Router + ":" + g.cfg.Node + ":" + id
+}
+
+func (g *Guard) attackKey(id string) string {
+	return "attack:" + g.cfg.Router + ":" + id
 }
 
 func (g *Guard) tick(ctx context.Context) {
@@ -311,15 +319,26 @@ func applyClearLocked(sv *server, v any) {
 	}
 	sv.cleared = stamp
 	sv.det.clear()
+	sv.shared = false
 }
 
+// save writes each server's state and, for a local attack, the shared
+// attack key; then it reads the shared attack keys of every server.
 func (g *Guard) save(ctx context.Context) {
 	now := g.cfg.Now().UnixMilli()
-	kv := map[string][]byte{}
+	kv, attacks := map[string][]byte{}, map[string][]byte{}
+	var ids []string
 	g.mu.Lock()
 	for id, sv := range g.servers {
 		d := sv.det
-		if sv.pending || d.warm > 0 {
+		if sv.pending {
+			continue
+		}
+		ids = append(ids, id)
+		if d.attack {
+			attacks[g.attackKey(id)] = []byte(strconv.FormatInt(d.since.UnixMilli(), 10))
+		}
+		if d.warm > 0 {
 			continue // no baselines yet: a restore must start warm-up again
 		}
 		b, _ := json.Marshal(savedState{FM: d.fast.mean, FV: d.fast.v, SM: d.slow.mean, SV: d.slow.v,
@@ -331,6 +350,42 @@ func (g *Guard) save(ctx context.Context) {
 	if len(kv) > 0 {
 		_ = g.st.setAll(ctx, "save", kv, stateTTL)
 	}
+	if len(attacks) > 0 {
+		_ = g.st.setAll(ctx, "shared_attack_write", attacks, sharedAttackTTL)
+	}
+	if len(ids) == 0 {
+		return
+	}
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		keys[i] = g.attackKey(id)
+	}
+	vs, err := g.st.mget(ctx, "shared_attack_read", keys)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for i, id := range ids {
+		sv, ok := g.servers[id]
+		if !ok {
+			continue
+		}
+		sv.shared = false // a store error or a missing key: not under attack
+		if err != nil {
+			continue
+		}
+		if raw, ok := vs[i].(string); ok {
+			since, perr := strconv.ParseInt(raw, 10, 64)
+			// its own start is this replica's echo: it must not outlive the local attack
+			sv.shared = perr == nil && since > sv.cleared && since != sv.det.since.UnixMilli()
+		}
+	}
+}
+
+// SaveForTest runs the 10 s save cycle now, after the restore read of any
+// server seen for the first time. Test-only: the routers' tests use it to
+// read another replica's shared attack key.
+func (g *Guard) SaveForTest(ctx context.Context) {
+	g.restorePending(ctx, g.cfg.Now())
+	g.save(ctx)
 }
 
 // poll reads the settings key and the admin-clear stamps of known servers.
