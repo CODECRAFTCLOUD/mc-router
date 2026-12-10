@@ -656,7 +656,8 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 	if c.bot != nil && isJoinIntent(nextState) {
 		if botID, _ = c.routes.GetBotGuardInfo(resolvedHost); botID != "" {
 			botSrc, botSrcOK = c.botSource(frontendConn, clientAddr)
-			name := "" // transfer intent sends no Login Start: the wait is the source's
+			// no name (transfer intent, or a truncated or empty Login Start): the wait is the source's
+			name := ""
 			if playerInfo != nil {
 				name = playerInfo.Name
 			}

@@ -326,6 +326,23 @@ func TestBotJoinUntrustedSourceIsNotChallenged(t *testing.T) {
 	assert.Equal(t, 0, testutil.CollectAndCount(l.m.BotChallenge))
 }
 
+// Readiness review F10: a public peer that is not a trusted proxy is keyed by
+// its own address (any header it sent is ignored by the listener) and is
+// challenged under mitigation.
+func TestBotJoinUntrustedPublicPeerIsChallenged(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: true})
+	l.guard.ForceAttackForTest(botID)
+	conn, client := net.Pipe()
+	t.Cleanup(func() { _ = conn.Close(); _ = client.Close() })
+	go func() { _, _ = io.Copy(io.Discard, client) }()
+
+	src, ok := l.c.botSource(conn, &net.TCPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 40000})
+	assert.Equal(t, "203.0.113.9", src, "keyed by the peer's own address")
+	assert.False(t, ok, "never known-good")
+	assert.False(t, l.c.bot.admit(t.Context(), conn, botID, src, "steve", ok), "kicked")
+	assert.Equal(t, 1.0, l.challenges("kicked"))
+}
+
 func TestChallengeable(t *testing.T) {
 	assert.True(t, challengeable("203.0.113.9", true), "a trusted Source key")
 	assert.True(t, challengeable("203.0.113.9", false), "a public peer that reached the router directly")
