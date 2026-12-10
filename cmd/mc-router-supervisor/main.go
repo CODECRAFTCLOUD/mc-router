@@ -13,6 +13,7 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,13 +55,22 @@ const prSetChildSubreaper = 36
 // restartDelay keeps a router that crashes at once from spinning a core.
 const restartDelay = time.Second
 
+// An installed binary that exits within quickExit of its start quickExits times in a
+// row counts as failing to start (spec A6, #1562): the image's binary runs instead
+// until the pod restarts.
+const (
+	quickExit  = 10 * time.Second
+	quickExits = 3
+)
+
 // supervise returns the exit code of the last process it reaped.
 func supervise(argv []string, pidfile, current string) int {
 	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, prSetChildSubreaper, 1, 0); e != 0 {
 		log.Printf("SUPERVISOR subreaper: %v", e)
 	}
 	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
+	// SIGHUP too: unhandled, it would end PID 1 and the container (F2 review M7)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	defer signal.Stop(sigs)
 
 	image, err := exec.LookPath(argv[0])
@@ -73,21 +84,26 @@ func supervise(argv []string, pidfile, current string) int {
 		return 127
 	}
 	var mu sync.Mutex
-	stopping := false
+	var stopSig syscall.Signal // the SIGTERM or SIGINT being forwarded; 0 until one comes
 	go func() {
 		for s := range sigs {
+			sig := s.(syscall.Signal)
 			mu.Lock()
-			stopping = true
-			target := child
-			mu.Unlock()
-			if pid, err := readPid(pidfile); err == nil {
-				target = pid
+			if sig != syscall.SIGHUP {
+				stopSig = sig
 			}
-			log.Printf("SUPERVISOR forward %v to pid=%d", s, target)
-			_ = syscall.Kill(target, s.(syscall.Signal))
+			c := child
+			mu.Unlock()
+			if sig == syscall.SIGHUP {
+				forward(sig, liveRouter(c, pidfile)) // it reloads its config, as when it was PID 1
+				continue
+			}
+			forward(sig, routers(pidfile)...)
 		}
 	}()
 
+	fromCurrent := map[int]time.Time{} // routers started from current, with their start
+	quick, useImage := 0, false
 	code := 0
 	for {
 		var ws syscall.WaitStatus
@@ -109,14 +125,33 @@ func supervise(argv []string, pidfile, current string) int {
 		log.Printf("SUPERVISOR reaped pid=%d code=%d", pid, code)
 
 		mu.Lock()
-		restart := code != 0 && !stopping && routerDied(pid, child, pidfile)
+		sig := stopSig
+		restart := code != 0 && sig == 0 && routerDied(pid, child, pidfile)
 		mu.Unlock()
+		if sig != 0 {
+			// a router taking over in a handover is ours only once the old one has
+			// exited, so it gets the signal now (F2 review M5)
+			forward(sig, routers(pidfile)...)
+		}
+		if at, ok := fromCurrent[pid]; ok {
+			delete(fromCurrent, pid)
+			if code != 0 && time.Since(at) < quickExit {
+				quick++
+			} else {
+				quick = 0
+			}
+			if quick >= quickExits && !useImage {
+				useImage = true
+				log.Printf("SUPERVISOR_FALLBACK binary=%s: %s exited within %v of its start %d times in a row; the image's binary runs until the pod restarts",
+					image, current, quickExit, quick)
+			}
+		}
 		if !restart {
 			continue
 		}
 		time.Sleep(restartDelay)
 		bin := image
-		if isExecutable(current) {
+		if !useImage && isExecutable(current) {
 			bin = current
 		}
 		next, err := start(bin, argv)
@@ -130,6 +165,9 @@ func supervise(argv []string, pidfile, current string) int {
 			continue
 		}
 		log.Printf("SUPERVISOR_RESTART binary=%s pid=%d", bin, next)
+		if bin != image {
+			fromCurrent[next] = time.Now()
+		}
 		mu.Lock()
 		child = next
 		mu.Unlock()
@@ -159,6 +197,56 @@ func routerDied(pid, child int, pidfile string) bool {
 		return false // the pidfile's router is alive
 	default:
 		return pid == child
+	}
+}
+
+// liveRouter is the pidfile's pid while it is alive, else the direct child.
+func liveRouter(child int, pidfile string) int {
+	if pid, err := readPid(pidfile); err == nil && syscall.Kill(pid, 0) == nil {
+		return pid
+	}
+	return child
+}
+
+// routers lists every router this supervisor knows: its own children (the router it
+// started, and one that took over once the router before it exited) and the pidfile's.
+func routers(pidfile string) []int {
+	pids := children()
+	if pid, err := readPid(pidfile); err == nil && !slices.Contains(pids, pid) {
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+// children lists the processes whose parent is this one, from /proc.
+func children() []int {
+	ents, _ := os.ReadDir("/proc")
+	self := strconv.Itoa(os.Getpid())
+	var out []int
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		b, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		// pid (comm) state ppid ...; comm may hold spaces and parentheses
+		f := strings.Fields(string(b[bytes.LastIndexByte(b, ')')+1:]))
+		if len(f) > 1 && f[1] == self {
+			out = append(out, pid)
+		}
+	}
+	return out
+}
+
+func forward(sig syscall.Signal, pids ...int) {
+	for _, pid := range pids {
+		if pid > 1 && pid != os.Getpid() {
+			log.Printf("SUPERVISOR forward %v to pid=%d", sig, pid)
+			_ = syscall.Kill(pid, sig)
+		}
 	}
 }
 

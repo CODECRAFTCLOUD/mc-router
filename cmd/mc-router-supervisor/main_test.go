@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -71,6 +72,31 @@ func helper(mode string) {
 		select {
 		case <-ch:
 			_ = os.WriteFile(pidfile, []byte("1"), 0o644)
+			os.Exit(0)
+		case <-time.After(10 * time.Second):
+			os.Exit(1)
+		}
+	case "handing-over": // an old router mid-handover: its successor is not ours yet
+		spawn("term7-quiet")
+		time.Sleep(10 * time.Second) // SIGTERM ends it before this
+		os.Exit(1)
+	case "term7-quiet": // the router taking over: exits 7 on SIGTERM, not in the pidfile yet
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGTERM)
+		_ = os.WriteFile(marker, []byte("ready"), 0o644)
+		select {
+		case <-ch:
+			os.Exit(7)
+		case <-time.After(10 * time.Second):
+			os.Exit(1)
+		}
+	case "hup": // a router that reloads on SIGHUP; here it records it and exits
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGHUP)
+		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
+		select {
+		case <-ch:
+			_ = os.WriteFile(marker, []byte("hup"), 0o644)
 			os.Exit(0)
 		case <-time.After(10 * time.Second):
 			os.Exit(1)
@@ -196,4 +222,72 @@ func TestDockerfileKeepsNethernetEntrypointOverride(t *testing.T) {
 	assert.Contains(t, df, "COPY --from=builder /build/mc-router-supervisor /mc-router-supervisor")
 	assert.Contains(t, df, "./cmd/mc-router-supervisor")
 	assert.Contains(t, df, `ENTRYPOINT ["/mc-router-supervisor", "--", "/mc-router"]`)
+}
+
+// F2 review M5: SIGTERM during a handover reaches the old router; the one taking over
+// becomes the supervisor's child when the old one exits, and gets it then.
+func TestSuperviseForwardsTermToTheRouterTakingOver(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "marker")
+	t.Setenv("ZD_HELPER", "handing-over")
+	t.Setenv("ZD_MARKER", marker)
+	done := make(chan int, 1)
+	go func() { done <- supervise(selfArgv(t), filepath.Join(dir, "router.pid"), "") }()
+	require.Eventually(t, func() bool { _, err := os.Stat(marker); return err == nil }, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
+	select {
+	case code := <-done:
+		assert.Equal(t, 7, code, "the router taking over exits 7 on SIGTERM")
+	case <-time.After(5 * time.Second):
+		t.Fatal("SIGTERM never reached the router taking over")
+	}
+}
+
+// F2 review M6 (#1562): an installed binary that exits within 10 s of start three
+// times in a row is dropped for the image's binary.
+func TestCrashingCurrentFallsBackToTheImage(t *testing.T) {
+	dir := t.TempDir()
+	marker, current := filepath.Join(dir, "marker"), filepath.Join(dir, "current")
+	require.NoError(t, os.WriteFile(current, []byte("#!/bin/sh\nexit 1\n"), 0o755))
+	t.Setenv("ZD_HELPER", "fail-once")
+	t.Setenv("ZD_MARKER", marker)
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	done := make(chan int, 1)
+	go func() { done <- supervise(selfArgv(t), "", current) }()
+	select {
+	case code := <-done:
+		assert.Equal(t, 0, code)
+	case <-time.After(15 * time.Second):
+		t.Fatal("the crashing installed binary was restarted for good")
+	}
+	got, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	assert.Equal(t, "image", string(got), "the image's binary did not run after the fallback")
+	assert.Equal(t, 3, strings.Count(logs.String(), "SUPERVISOR_RESTART binary="+current), logs.String())
+	assert.Contains(t, logs.String(), "SUPERVISOR_FALLBACK")
+}
+
+// F2 review M7: SIGHUP to PID 1 goes to the router, as when the router was PID 1, and
+// never ends the supervisor.
+func TestSuperviseForwardsHupAndLivesOn(t *testing.T) {
+	dir := t.TempDir()
+	pidfile, marker := filepath.Join(dir, "router.pid"), filepath.Join(dir, "marker")
+	t.Setenv("ZD_HELPER", "hup")
+	t.Setenv("ZD_PIDFILE", pidfile)
+	t.Setenv("ZD_MARKER", marker)
+	done := make(chan int, 1)
+	go func() { done <- supervise(selfArgv(t), pidfile, "") }()
+	waitPidfile(t, pidfile)
+	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGHUP))
+	select {
+	case code := <-done:
+		assert.Equal(t, 0, code)
+	case <-time.After(5 * time.Second):
+		t.Fatal("SIGHUP was not forwarded to the router")
+	}
+	got, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	assert.Equal(t, "hup", string(got))
 }
