@@ -422,7 +422,9 @@ func validateBotConfig(config *Config) error {
 // replays them) and after each settings poll that changes them.
 func followGuardRates(g *botguard.Guard, l *connRateLimiter) {
 	g.OnSettings(func(st botguard.Settings) {
-		l.SetRates(st.ConnRateLimit, st.ConnRateLimitPerIP)
+		if !l.SetRates(st.ConnRateLimit, st.ConnRateLimitPerIP) {
+			return // another setting changed
+		}
 		logrus.WithField("perSecond", st.ConnRateLimit).WithField("perSecondPerIP", st.ConnRateLimitPerIP).
 			Info("Limiting new connections")
 	})

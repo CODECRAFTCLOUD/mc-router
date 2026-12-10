@@ -59,11 +59,16 @@ func newConnRateLimiter(globalPerSec, perIPPerSec int) *connRateLimiter {
 }
 
 // SetRates changes the rates per second (bursts 2x global, 4x per IP; <= 0 turns
-// the tier off). The buckets already held keep their tokens and take the new
+// the tier off) and reports whether a rate changed. The buckets already held keep their tokens and take the new
 // rates, so an IP already seen does not start again with a full burst.
-func (l *connRateLimiter) SetRates(globalPerSec, perIPPerSec int) {
+func (l *connRateLimiter) SetRates(globalPerSec, perIPPerSec int) (changed bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	oldGlobal, oldPerIP := rate.Limit(0), l.perIPRate
+	if l.global != nil {
+		oldGlobal = l.global.Limit()
+	}
 
 	switch {
 	case globalPerSec <= 0:
@@ -83,6 +88,11 @@ func (l *connRateLimiter) SetRates(globalPerSec, perIPPerSec int) {
 		entry.limiter.SetLimit(l.perIPRate)
 		entry.limiter.SetBurst(l.perIPBurst)
 	}
+	newGlobal := rate.Limit(0)
+	if l.global != nil {
+		newGlobal = l.global.Limit()
+	}
+	return newGlobal != oldGlobal || l.perIPRate != oldPerIP
 }
 
 // globalTokens reports the global tier's available tokens, ok false when it is off.

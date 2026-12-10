@@ -114,3 +114,13 @@ func TestSetRatesAppliesToExistingIPs(t *testing.T) {
 	assert.Equal(t, 100.0, global)
 	assert.Equal(t, 50.0, perIP)
 }
+
+// Review M6: SetRates reports a change, so the router logs only a real one.
+func TestSetRatesReportsAChange(t *testing.T) {
+	l := newConnRateLimiter(200, 5)
+	assert.False(t, l.SetRates(200, 5), "the same rates")
+	assert.True(t, l.SetRates(300, 5), "global")
+	assert.True(t, l.SetRates(300, 6), "per IP")
+	assert.True(t, l.SetRates(0, 6), "global off")
+	assert.False(t, l.SetRates(-1, 6), "off either way")
+}
