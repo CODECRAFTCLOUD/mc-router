@@ -190,3 +190,19 @@ func procState(pid int) string {
 	}
 	return f[0]
 }
+
+// R1 review I5: as PID 1 (an image with no supervisor) a handover's os.Exit(0) would
+// end the PID namespace and drop every player, so the router refuses it.
+func TestHandoverRefusedAsPid1(t *testing.T) {
+	s, cfg := testServer(t)
+	cfg.HandoverNext = filepath.Join(t.TempDir(), "never-started")
+	getpid = func() int { return 1 }
+	t.Cleanup(func() { getpid = os.Getpid })
+
+	err := runHandover(t.Context(), s, cfg)
+	require.EqualError(t, err, "pid1")
+	b, rerr := os.ReadFile(cfg.HandoverResult)
+	require.NoError(t, rerr)
+	assert.Contains(t, string(b), "abort at=")
+	assert.Contains(t, string(b), "reason=pid1")
+}

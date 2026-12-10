@@ -112,6 +112,11 @@ func writeResult(path, status, rest string) {
 
 // handOver runs the old process's side; it returns the ok result's fields.
 func handOver(ctx context.Context, s *server.Server, cfg *CliConfig) (string, error) {
+	if getpid() == 1 {
+		// no supervisor (Dockerfile.release): this process's exit at the end would end
+		// the PID namespace and every player's connection with it
+		return "", errors.New("pid1")
+	}
 	t0 := time.Now()
 	h := &handoverOut{s: s, c: s.Connector(), result: cfg.HandoverResult, pidfile: cfg.HandoverPidfile}
 	if err := h.start(cfg.HandoverNext); err != nil {
@@ -621,3 +626,6 @@ func oldGone(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
+
+// getpid is os.Getpid; a variable for the tests.
+var getpid = os.Getpid

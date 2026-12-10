@@ -725,3 +725,17 @@ func TestInstallFailsWhenThePidfileKeepsNamingADeadRouter(t *testing.T) {
 	require.ErrorContains(t, err, "reason=no-pidfile")
 	assert.GreaterOrEqual(t, time.Since(t0), 300*time.Millisecond, "failed before the wait")
 }
+
+// R1 review I5: a pidfile naming PID 1 is a router with no supervisor; signalling it
+// would end the container. install refuses at once.
+func TestInstallRefusesPid1(t *testing.T) {
+	dir := t.TempDir()
+	pidfile := filepath.Join(dir, "router.pid")
+	require.NoError(t, os.WriteFile(pidfile, []byte("1\n"), 0o644))
+	t0 := time.Now()
+	old, _, err := install(selfArgv(t)[0], filepath.Join(dir, "next"), filepath.Join(dir, "current"), pidfile,
+		filepath.Join(dir, "handover.result"), 5*time.Second)
+	require.ErrorContains(t, err, "reason=pid1")
+	assert.Equal(t, 0, old)
+	assert.Less(t, time.Since(t0), 2*time.Second, "refused at once, no wait")
+}

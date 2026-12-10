@@ -327,6 +327,10 @@ func install(from, to, current, pidfile, result string, wait time.Duration) (old
 	var start time.Time
 	for deadline := time.Now().Add(pidfileWait); ; time.Sleep(250 * time.Millisecond) {
 		if old, err = readPid(pidfile); err == nil {
+			if old == 1 {
+				// a router with no supervisor: the handover's exit would end the container
+				return 0, r, fmt.Errorf("reason=pid1: %s names PID 1, a router with no supervisor", pidfile)
+			}
 			start = time.Now()
 			if err = syscall.Kill(old, syscall.SIGUSR2); err == nil {
 				break
