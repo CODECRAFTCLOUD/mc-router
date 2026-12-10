@@ -651,12 +651,14 @@ func b2f(b bool) float64 {
 	return 0
 }
 
-// decodeSettings reads the settings key over last, so a field the key lacks
-// keeps its last value. The numbers are JSON numbers; the integer ones are
-// truncated. A k or floor outside the API's bounds (k 2-20, floor 1-100), or a
-// rate limit outside the owner's (global 50-100000, per IP 2-1000 per second),
-// takes its value from defaults, the startup flags. rejected names the rate
-// limit fields that did, for the settings_rejected_total metric.
+// decodeSettings reads the settings key over last, so a mitigation switch, k or
+// floor the key lacks keeps its last value. A rate limit the key lacks takes its
+// value from defaults, the startup flags, so a process started after the field
+// went away agrees with the running one. The numbers are JSON numbers; the
+// integer ones are truncated. A k or floor outside the API's bounds (k 2-20,
+// floor 1-100), or a rate limit outside the owner's (global 50-100000, per IP
+// 2-1000 per second), takes its value from defaults. rejected names the rate
+// limit fields out of bounds, for the settings_rejected_total metric.
 func decodeSettings(b []byte, last, defaults Settings) (s Settings, rejected []string, err error) {
 	var raw struct {
 		JavaMitigation     *bool    `json:"javaMitigation"`
@@ -689,10 +691,10 @@ func decodeSettings(b []byte, last, defaults Settings) (s Settings, rejected []s
 		}
 	}
 	rateField := func(v *float64, lo, hi float64, field string, dst *int, flag int) {
+		*dst = flag
 		if v == nil {
 			return
 		}
-		*dst = flag
 		if within(*v, lo, hi) {
 			*dst = int(*v)
 		} else {

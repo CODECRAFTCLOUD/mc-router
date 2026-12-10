@@ -904,3 +904,21 @@ func TestReloadTakesTheStoredRates(t *testing.T) {
 	assert.Equal(t, old.g.Settings(), next.g.Settings())
 	assert.Equal(t, []Settings{old.g.Settings()}, got)
 }
+
+// A rate field the key had and then lost (an API rolled back to one that writes only
+// k and floor) takes the flag value, not the last value: every process agrees, the
+// old one and one started after. k and floor keep their last value.
+func TestDecodeRateFieldsAbsentAfterPresentTakeTheFlags(t *testing.T) {
+	mr := miniredis.RunT(t)
+	f := newRateGuard(t, mr)
+	require.NoError(t, mr.Set("settings", `{"k":4,"floor":7,"connRateLimit":1000,"connRateLimitPerIp":20}`))
+	f.g.poll(t.Context())
+	require.Equal(t, 1000, f.g.Settings().ConnRateLimit)
+
+	require.NoError(t, mr.Set("settings", `{"javaMitigation":true}`))
+	f.g.poll(t.Context())
+	want := rateFlags
+	want.JavaMitigation, want.K, want.Floor = true, 4, 7
+	assert.Equal(t, want, f.g.Settings())
+	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.settingsRejected.WithLabelValues("connRateLimit")), "absent is not a reject")
+}
