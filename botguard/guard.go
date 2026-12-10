@@ -586,8 +586,9 @@ func (g *Guard) SaveForTest(ctx context.Context) {
 }
 
 // poll reads the settings key and the admin-clear stamps of known servers.
-// A missing key or a store error keeps the last settings read. It returns the
-// error of the settings read.
+// A store error keeps the last settings read. A missing key keeps them too,
+// except the rate limits, which take the flag values as a process started then
+// would. It returns the error of the settings read.
 func (g *Guard) poll(ctx context.Context) error {
 	b, found, err := g.st.get(ctx, "settings", "settings")
 	readErr := err
@@ -597,6 +598,7 @@ func (g *Guard) poll(ctx context.Context) error {
 	case err != nil:
 	case !found:
 		g.m.settingsMissing.Inc()
+		g.settings.ConnRateLimit, g.settings.ConnRateLimitPerIP = g.cfg.Defaults.ConnRateLimit, g.cfg.Defaults.ConnRateLimitPerIP
 	default:
 		s, rejected, err := decodeSettings(b, g.settings, g.cfg.Defaults)
 		if err != nil {

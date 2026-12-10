@@ -923,3 +923,28 @@ func TestDecodeRateFieldsAbsentAfterPresentTakeTheFlags(t *testing.T) {
 	assert.Equal(t, want, f.g.Settings())
 	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.settingsRejected.WithLabelValues("connRateLimit")), "absent is not a reject")
 }
+
+// A missing settings key gives the rate limits the flag values, as a process started
+// then would have (k, floor and the switches keep their last value). A store error is
+// not a missing key: everything stays.
+func TestMissingKeyRatesTakeTheFlagsStoreErrorKeepsThem(t *testing.T) {
+	mr := miniredis.RunT(t)
+	f := newRateGuard(t, mr)
+	stored := `{"javaMitigation":true,"k":4,"floor":7,"connRateLimit":1000,"connRateLimitPerIp":20}`
+	require.NoError(t, mr.Set("settings", stored))
+	f.g.poll(t.Context())
+	last := f.g.Settings()
+	require.Equal(t, 1000, last.ConnRateLimit)
+
+	mr.SetError("LOADING")
+	f.g.poll(t.Context())
+	assert.Equal(t, last, f.g.Settings(), "store unreachable: the last rates")
+	mr.SetError("")
+
+	mr.Del("settings")
+	f.g.poll(t.Context())
+	want := last
+	want.ConnRateLimit, want.ConnRateLimitPerIP = rateFlags.ConnRateLimit, rateFlags.ConnRateLimitPerIP
+	assert.Equal(t, want, f.g.Settings(), "key deleted: the flag rates, the rest kept")
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.settingsMissing))
+}
