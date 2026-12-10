@@ -84,8 +84,11 @@ specific to uniz.host:
 
 ### Building
 
-`docker build .` produces one image holding both binaries. Its entrypoint is `/mc-router`; run the NetherNet router
-with `command: ["/nethernet-router"]`. The image is built by hand, with no CI on this branch. uniz.host runs
+`podman build --build-arg VERSION=<commit> -t ghcr.io/codecraftcloud/mc-router:<commit> .` produces one image holding
+`/mc-router`, `/nethernet-router` and `/mc-router-supervisor`. `VERSION` (default `dev`) is the router's version: it is
+logged at start (`mc-router starting version=…`) and in `HANDOVER_IN` / `HANDOVER_OUT`, which the handover script
+checks, so always pass the tag. The entrypoint is `/mc-router-supervisor -- /mc-router`; run the NetherNet router with
+`command: ["/nethernet-router"]`. The image is built by hand, with no CI on this branch. uniz.host runs
 `ghcr.io/codecraftcloud/mc-router:<commit>`.
 
 ---

@@ -69,6 +69,7 @@ func main() {
 	} else {
 		logrus.SetLevel(cliConfig.LogLevel)
 	}
+	logrus.WithField("version", version).WithField("pid", os.Getpid()).Info("mc-router starting")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()

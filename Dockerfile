@@ -1,4 +1,7 @@
 FROM golang:1.27.2 AS builder
+# The router's version, logged at start and in HANDOVER_IN / HANDOVER_OUT; the handover
+# script checks it. Pass the release tag: --build-arg VERSION=<tag>.
+ARG VERSION=dev
 
 WORKDIR /build
 
@@ -9,7 +12,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 COPY . .
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    CGO_ENABLED=0 go build -buildvcs=false -o /build/ ./cmd/mc-router ./cmd/nethernet-router ./cmd/mc-router-supervisor
+    CGO_ENABLED=0 go build -buildvcs=false -ldflags "-X main.version=${VERSION}" -o /build/ ./cmd/mc-router ./cmd/nethernet-router ./cmd/mc-router-supervisor
 
 FROM cgr.dev/chainguard/static
 # The NetherNet DaemonSet runs this image with command: ["/nethernet-router"], which
