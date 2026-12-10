@@ -122,8 +122,9 @@ func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend) (checked
 	}
 	// UnderAttack includes the attack shared through the store for every routed
 	// server, so a legacy join (spread over every router pod by the -nn-legacy
-	// Services) is checked on any pod, within about 10 s of the attack starting
-	// elsewhere.
+	// Services) is checked on any pod: up to about 20 s after the attack starts
+	// elsewhere (the writer's save, then this pod's), and until up to about 40 s
+	// after it ends (the key's 30 s TTL after the last write).
 	if !bot.Guard.Settings().BedrockMitigation || !bot.Guard.UnderAttack(id) {
 		return false, true
 	}

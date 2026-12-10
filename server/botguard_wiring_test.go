@@ -616,7 +616,7 @@ func TestValidateBotConfigRefusesNaN(t *testing.T) {
 // replica's attack:mc-router:<id> key puts it under attack here too.
 func TestBotJoinSharedAttackChallengesOnAQuietReplica(t *testing.T) {
 	l := newBotLab(t, botLabOpts{mitigation: true})
-	require.NoError(t, l.mr.Set("attack:mc-router:"+botID, fmt.Sprint(l.clk.now().UnixMilli())))
+	require.NoError(t, l.mr.Set("attack:mc-router:"+botID, fmt.Sprintf("%d:node-c", l.clk.now().UnixMilli())))
 	l.guard.SaveForTest(t.Context())
 
 	assertAttackKick(t, l.join(t, botSrc, intentJoin))

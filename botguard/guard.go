@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -56,13 +57,13 @@ type server struct {
 	downLabel   string              // store_down label of the live bot_attack_active series
 	startedDown bool                // the current attack started while the store was down
 	retry       bool                // the restore read failed: retry it each tick until the start warm-up ends
-	shared      bool                // another replica's attack:<router>:<id> is newer than cleared
+	shared      bool                // another node's attack:<router>:<id> is newer than the clear
 }
 
 // routedServer is the shared attack state of a routed server, kept apart from
 // the detector so a server with no join on this replica still follows it.
 type routedServer struct {
-	shared  bool  // used while the server has no ready detector entry
+	since   int64 // another node's attack start last read (unix ms), 0 for none
 	cleared int64 // last admin-clear stamp read with the shared key
 }
 
@@ -164,7 +165,7 @@ func (g *Guard) UnderAttack(serverID string) bool {
 		return sv.det.attack || sv.shared
 	}
 	r := g.routed[serverID]
-	return r != nil && r.shared
+	return r != nil && r.since > r.cleared
 }
 
 func (g *Guard) Settings() Settings {
@@ -299,13 +300,16 @@ func (g *Guard) restorePending(ctx context.Context, now time.Time) {
 			continue
 		}
 		sv.pending = false
-		if sv.retry = err != nil && sv.det.warm > 0; err != nil {
-			continue
+		if sv.retry = err != nil && sv.det.warm > 0; err == nil {
+			if raw, ok := vs[i].(string); ok {
+				restoreLocked(sv, raw, now)
+			}
+			applyClearLocked(sv, vs[len(ids)+i])
 		}
-		if raw, ok := vs[i].(string); ok {
-			restoreLocked(sv, raw, now)
+		// the entry is ready now: carry over the shared attack read while it was routed only
+		if r := g.routed[id]; r != nil {
+			sv.shared = r.since > max(sv.cleared, r.cleared)
 		}
-		applyClearLocked(sv, vs[len(ids)+i])
 	}
 }
 
@@ -317,8 +321,9 @@ func restoreLocked(sv *server, raw string, now time.Time) {
 	d := sv.det
 	d.fast, d.slow, d.warm = ewma{s.FM, s.FV}, ewma{s.SM, s.SV}, 0
 	sv.cleared = s.Clear
+	d.since = time.UnixMilli(s.Since)
 	if s.Attack && now.UnixMilli()-s.Saved < restoreAttackUnder.Milliseconds() {
-		d.attack, d.since, sv.startedDown = true, time.UnixMilli(s.Since), s.StartedDown
+		d.attack, sv.startedDown = true, s.StartedDown
 	}
 }
 
@@ -354,7 +359,7 @@ func (g *Guard) save(ctx context.Context) {
 		}
 		ids = append(ids, id)
 		if d.attack {
-			attacks[g.attackKey(id)] = []byte(strconv.FormatInt(d.since.UnixMilli(), 10))
+			attacks[g.attackKey(id)] = []byte(strconv.FormatInt(d.since.UnixMilli(), 10) + ":" + g.cfg.Node)
 		}
 		if d.warm > 0 {
 			continue // no baselines yet: a restore must start warm-up again
@@ -399,9 +404,13 @@ func (g *Guard) save(ctx context.Context) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for i, id := range ids {
-		if sv, ok := g.servers[id]; ok {
-			// its own start is this replica's echo: it must not outlive the local attack
-			sv.shared = sharedNewer(at(i), sv.cleared, sv.det.since.UnixMilli())
+		// a pending entry may be a new one made during the MGET: its restore decides
+		if sv, ok := g.servers[id]; ok && !sv.pending {
+			cleared := sv.cleared
+			if r := g.routed[id]; r != nil {
+				cleared = max(cleared, r.cleared)
+			}
+			sv.shared = g.otherStart(at(i)) > cleared
 		}
 	}
 	for i, id := range routedOnly {
@@ -413,15 +422,28 @@ func (g *Guard) save(ctx context.Context) {
 		if stamp, ok := parseMs(at(j + 1)); ok && stamp > r.cleared {
 			r.cleared = stamp
 		}
-		r.shared = sharedNewer(at(j), r.cleared, 0)
+		r.since = g.otherStart(at(j))
 	}
 }
 
-// sharedNewer reports whether v, an attack start read from the store, is newer
-// than the clear stamp and is not the replica's own start.
-func sharedNewer(v any, cleared, own int64) bool {
-	since, ok := parseMs(v)
-	return ok && since > cleared && since != own
+// otherStart reads an attack:<router>:<id> value, "<since>:<node>", and returns
+// the start when another node wrote it; 0 for its own node's value (it must
+// not outlive the local attack, also across a restart), a missing key or an
+// unreadable value.
+func (g *Guard) otherStart(v any) int64 {
+	raw, ok := v.(string)
+	if !ok {
+		return 0
+	}
+	ms, node, ok := strings.Cut(raw, ":")
+	if !ok || node == g.cfg.Node {
+		return 0
+	}
+	since, ok := parseMs(ms)
+	if !ok {
+		return 0
+	}
+	return since
 }
 
 func parseMs(v any) (int64, bool) {

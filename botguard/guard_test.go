@@ -438,6 +438,12 @@ func TestGuardNewRefusesEmptyNode(t *testing.T) {
 
 const sharedKey = "attack:mc-router:" + gid
 
+// sharedValue is an attack:<router>:<id> value: the start in unix ms, then
+// the writer's node.
+func sharedValue(start time.Time, node string) string {
+	return strconv.FormatInt(start.UnixMilli(), 10) + ":" + node
+}
+
 // sharedReplica is replica B: it routes gid, is past the restore read and has
 // no attack of its own.
 func sharedReplica(t *testing.T, mr *miniredis.Miniredis, at time.Time) *guardFixture {
@@ -457,7 +463,7 @@ func TestGuardSharedAttackFollowsAnotherReplica(t *testing.T) {
 	require.True(t, mr.Exists(sharedKey))
 	assert.Equal(t, 30*time.Second, mr.TTL(sharedKey))
 	v, _ := mr.Get(sharedKey)
-	assert.Equal(t, strconv.FormatInt(a.g.servers[gid].det.since.UnixMilli(), 10), v, "the attack's start, unix ms")
+	assert.Equal(t, sharedValue(a.g.servers[gid].det.since, "node-a"), v, "the attack's start, unix ms, and the writer's node")
 
 	b := sharedReplica(t, mr, a.clk.now())
 	require.False(t, b.g.UnderAttack(gid))
@@ -477,11 +483,11 @@ func TestGuardSharedAttackNotNewerThanClearIsIgnored(t *testing.T) {
 	setClear(t, mr, gid, t0)
 	b.g.poll(t.Context())
 	for _, start := range []time.Time{t0, t0.Add(-time.Second)} {
-		require.NoError(t, mr.Set(sharedKey, strconv.FormatInt(start.UnixMilli(), 10)))
+		require.NoError(t, mr.Set(sharedKey, sharedValue(start, "node-c")))
 		b.g.save(t.Context())
 		assert.False(t, b.g.UnderAttack(gid), "an attack started at %v, cleared at %v", start, t0)
 	}
-	require.NoError(t, mr.Set(sharedKey, strconv.FormatInt(t0.Add(time.Millisecond).UnixMilli(), 10)))
+	require.NoError(t, mr.Set(sharedKey, sharedValue(t0.Add(time.Millisecond), "node-c")))
 	b.g.save(t.Context())
 	assert.True(t, b.g.UnderAttack(gid), "an attack started after the clear")
 }
@@ -489,7 +495,7 @@ func TestGuardSharedAttackNotNewerThanClearIsIgnored(t *testing.T) {
 func TestGuardSharedAttackStoreErrorFailsOpen(t *testing.T) {
 	mr := miniredis.RunT(t)
 	b := sharedReplica(t, mr, t0)
-	require.NoError(t, mr.Set(sharedKey, strconv.FormatInt(t0.UnixMilli(), 10)))
+	require.NoError(t, mr.Set(sharedKey, sharedValue(t0, "node-c")))
 	b.g.save(t.Context())
 	require.True(t, b.g.UnderAttack(gid))
 	mr.SetError("LOADING")
@@ -522,7 +528,7 @@ func TestGuardSharedAttackLapsesAfterLocalAttackEnds(t *testing.T) {
 func TestGuardClearResetsSharedAttackAtOnce(t *testing.T) {
 	mr := miniredis.RunT(t)
 	b := sharedReplica(t, mr, t0)
-	require.NoError(t, mr.Set(sharedKey, strconv.FormatInt(t0.UnixMilli(), 10)))
+	require.NoError(t, mr.Set(sharedKey, sharedValue(t0, "node-c")))
 	b.g.save(t.Context())
 	require.True(t, b.g.UnderAttack(gid))
 	setClear(t, mr, gid, t0.Add(time.Second))
@@ -571,4 +577,67 @@ func TestGuardForgetStopsTheSharedRead(t *testing.T) {
 	n := mr.CommandCount()
 	b.g.SaveForTest(t.Context())
 	assert.Equal(t, n, mr.CommandCount(), "nothing is left to read")
+}
+
+// Review I-1: the first join on a quiet replica makes the server's entry ready
+// on the next tick; it must keep following the shared attack until its own
+// save cycle reads the key again.
+func TestGuardSharedAttackSurvivesTheFirstJoin(t *testing.T) {
+	a, mr := attackingReplica(t)
+	b := newGuardOn(t, mr, "node-b", a.clk.now(), false)
+	b.g.Track(gid)
+	b.g.SaveForTest(t.Context())
+	require.True(t, b.g.UnderAttack(gid))
+	b.g.Attempt(gid, "198.51.100.1", false) // the first join
+	assert.True(t, b.g.UnderAttack(gid), "challenged while its entry is pending")
+	for i := range 10 {
+		b.second(t)
+		assert.True(t, b.g.UnderAttack(gid), "a later join %d s on is still challenged", i+1)
+	}
+}
+
+// Review M-4: a clear already read for a routed server still holds when the
+// first join's restore read fails.
+func TestGuardSharedAttackKeepsTheClearWhenTheRestoreFails(t *testing.T) {
+	a, mr := attackingReplica(t)
+	setClear(t, mr, gid, a.clk.now().Add(time.Second))
+	b := newGuardOn(t, mr, "node-b", a.clk.now(), false)
+	b.g.Track(gid)
+	b.g.SaveForTest(t.Context())
+	require.False(t, b.g.UnderAttack(gid))
+	b.g.Attempt(gid, "198.51.100.1", false)
+	mr.SetError("LOADING")
+	b.second(t)
+	mr.SetError("")
+	b.g.save(t.Context())
+	assert.False(t, b.g.UnderAttack(gid), "an attack older than the clear stays cleared")
+}
+
+// Review M-1: a replica restarted while the key from its own attack is still
+// live ignores it, before and after the first join.
+func TestGuardRestartIgnoresItsOwnSharedKey(t *testing.T) {
+	a, mr := attackingReplica(t)
+	for range attackEndQuietSeconds {
+		a.second(t)
+	}
+	require.False(t, a.g.UnderAttack(gid))
+	a.g.save(t.Context())
+	require.True(t, mr.Exists(sharedKey), "the key from A's last attack save is still live")
+
+	r := newGuardOn(t, mr, "node-a", a.clk.now().Add(5*time.Second), false)
+	r.g.Track(gid)
+	r.g.SaveForTest(t.Context())
+	assert.False(t, r.g.UnderAttack(gid), "routed only: its own node's key")
+	r.g.Attempt(gid, "198.51.100.1", false)
+	r.second(t)
+	r.g.save(t.Context())
+	assert.False(t, r.g.UnderAttack(gid), "after the restore: still its own key")
+}
+
+func TestGuardSharedValueWithoutNodeIsNotShared(t *testing.T) {
+	mr := miniredis.RunT(t)
+	b := sharedReplica(t, mr, t0)
+	require.NoError(t, mr.Set(sharedKey, strconv.FormatInt(t0.UnixMilli(), 10)))
+	b.g.save(t.Context())
+	assert.False(t, b.g.UnderAttack(gid))
 }

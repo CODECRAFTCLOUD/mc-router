@@ -349,7 +349,7 @@ func TestBotJoinCountsAgainAfterRouteReturns(t *testing.T) {
 func TestBotJoinLegacySharedAttackNeedsXboxCheck(t *testing.T) {
 	f := newBotFixture(t, true)
 	f.awake() // the route reaches the tracker: this pod routes the server but saw no join
-	f.mr.Set("attack:nethernet:"+sigServer, strconv.FormatInt(time.Now().UnixMilli(), 10))
+	f.mr.Set("attack:nethernet:"+sigServer, strconv.FormatInt(time.Now().UnixMilli(), 10)+":node-c")
 	f.bot.Guard.SaveForTest(t.Context())
 	addr := f.serve(t, sigLegacy)
 
