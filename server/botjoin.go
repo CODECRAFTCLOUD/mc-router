@@ -77,9 +77,10 @@ func trustedProxyHeader(h *proxyproto.Header) bool {
 }
 
 // admit counts one join attempt and, while the server is under attack and the
-// Java mitigation is on, runs the rejoin challenge for an unknown source. It
-// returns false after kicking. Any store error lets the attempt through.
-func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src string, srcOK bool) bool {
+// Java mitigation is on, runs the rejoin challenge for an unknown source; name
+// is the Login Start name ("" for transfer intent), which the wait is kept per.
+// It returns false after kicking. Any store error lets the attempt through.
+func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src, name string, srcOK bool) bool {
 	var known bool
 	var err error
 	if srcOK {
@@ -89,7 +90,7 @@ func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src string
 	if known || err != nil || !b.guard.Settings().JavaMitigation || !b.guard.UnderAttack(serverID) {
 		return true
 	}
-	if pass, err := b.store.Rejoin(ctx, serverID, src, b.now()); pass || err != nil {
+	if pass, err := b.store.Rejoin(ctx, serverID, src, name, b.now()); pass || err != nil {
 		return true
 	}
 	_ = mcproto.WriteLoginDisconnect(conn, botAttackJSON)

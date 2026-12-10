@@ -156,8 +156,14 @@ func newBotLab(t *testing.T, o botLabOpts) *botLab {
 }
 
 // dial opens a connection from src through the PROXY listener and sends a
-// handshake with the given intent (and a Login Start for intent 2).
+// handshake with the given intent (and a Login Start as "steve" for intent 2).
 func (l *botLab) dial(t *testing.T, src string, intent mcproto.State) net.Conn {
+	t.Helper()
+	return l.dialAs(t, src, intent, "steve")
+}
+
+// dialAs is dial with the Login Start name for intent 2.
+func (l *botLab) dialAs(t *testing.T, src string, intent mcproto.State, name string) net.Conn {
 	t.Helper()
 	conn, err := net.Dial("tcp", l.addr)
 	require.NoError(t, err)
@@ -172,7 +178,7 @@ func (l *botLab) dial(t *testing.T, src string, intent mcproto.State) net.Conn {
 	}))
 	switch intent {
 	case intentJoin:
-		require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) { _ = mcproto.WriteString(w, "steve") }))
+		require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) { _ = mcproto.WriteString(w, name) }))
 	case intentPing:
 		require.NoError(t, writeTestPacket(conn, 0x00, nil))
 	}
@@ -238,6 +244,28 @@ func TestBotJoinRetryUnder5sNeverPasses(t *testing.T) {
 		assertAttackKick(t, l.join(t, botSrc, intentJoin))
 	}
 	assert.Equal(t, int32(0), l.accepted.Load())
+}
+
+// Readiness review B1, probe 1: a bot retrying every 4 s from a shared
+// address no longer keeps out a player behind it who waits.
+func TestBotJoinFastRetrierDoesNotLockOutAnotherPlayer(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: true})
+	l.guard.ForceAttackForTest(botID)
+	joinAs := func(name string) string {
+		conn := l.dialAs(t, botSrc, intentJoin, name)
+		defer conn.Close()
+		return reply(conn)
+	}
+
+	assertAttackKick(t, joinAs("bot")) // 0 s
+	l.clk.advance(time.Second)
+	assertAttackKick(t, joinAs("alex")) // 1 s
+	l.clk.advance(3 * time.Second)
+	assertAttackKick(t, joinAs("bot")) // 4 s
+	l.clk.advance(4 * time.Second)
+	assertAttackKick(t, joinAs("bot")) // 8 s
+	l.clk.advance(2 * time.Second)
+	assert.Equal(t, backendHi, joinAs("alex"), "alex waited 9 s under its own name")
 }
 
 func TestBotJoinKnownGoodPassesFirstTry(t *testing.T) {
@@ -385,7 +413,7 @@ func TestBotJoinStoreDownAdmitsAndWakes(t *testing.T) {
 	t.Run("rejoin read error: admitted", func(t *testing.T) {
 		l := newBotLab(t, botLabOpts{mitigation: true})
 		l.guard.ForceAttackForTest(botID)
-		failOn(l.mr, "GET")
+		failOn(l.mr, "MGET") // the rejoin read: the source's key and the name's in one call
 
 		assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
 	})
