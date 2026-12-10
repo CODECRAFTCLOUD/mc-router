@@ -995,8 +995,8 @@ func (c *Connector) pumpConnections(frontendConn, backendConn net.Conn, playerIn
 
 	errorsChan := make(chan error, 2)
 
-	go c.pumpFrames(backendConn, frontendConn, errorsChan, "backend", "frontend", clientAddr, playerInfo)
-	go c.pumpFrames(frontendConn, backendConn, errorsChan, "frontend", "backend", clientAddr, playerInfo)
+	go c.pumpFrames(newRelayDir(backendConn, frontendConn), errorsChan, "backend", "frontend", clientAddr, playerInfo)
+	go c.pumpFrames(newRelayDir(frontendConn, backendConn), errorsChan, "frontend", "backend", clientAddr, playerInfo)
 
 	select {
 	case err := <-errorsChan:
@@ -1012,9 +1012,9 @@ func (c *Connector) pumpConnections(frontendConn, backendConn net.Conn, playerIn
 	}
 }
 
-func (c *Connector) pumpFrames(incoming io.Reader, outgoing io.Writer, errors chan<- error, from, to string,
+func (c *Connector) pumpFrames(relay *relayDir, errors chan<- error, from, to string,
 	clientAddr net.Addr, playerInfo *PlayerInfo) {
-	amount, err := io.Copy(outgoing, incoming)
+	amount, err := relay.Run()
 	logrus.
 		WithField("client", clientAddr).
 		WithField("amount", amount).
@@ -1026,7 +1026,7 @@ func (c *Connector) pumpFrames(incoming io.Reader, outgoing io.Writer, errors ch
 	if err != nil {
 		errors <- err
 	} else {
-		// successful io.Copy return nil error, not EOF...to simulate that to trigger outer handling
+		// Run returns nil at EOF, like io.Copy; send EOF to trigger the outer handling
 		errors <- io.EOF
 	}
 }
