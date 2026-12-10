@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime/pprof"
 	"strconv"
+	"sync"
 
 	"github.com/itzg/mc-router/botguard"
 	"github.com/prometheus/client_golang/prometheus"
@@ -24,6 +25,7 @@ type Server struct {
 	routes             IRoutes
 	webhookScaler      *WebhookScaler
 	guard              *botguard.Guard // nil: bot-join protection off
+	apiMu              sync.Mutex      // a handover's abort sets api while the signal loop reads it
 	api                *ApiServer      // nil until the API serves
 	ready              <-chan struct{}
 }
@@ -313,7 +315,11 @@ func (s *Server) Connector() *Connector { return s.connector }
 func (s *Server) Guard() *botguard.Guard { return s.guard }
 
 // Api is the API server; nil when there is none or it is not serving yet.
-func (s *Server) Api() *ApiServer { return s.api }
+func (s *Server) Api() *ApiServer {
+	s.apiMu.Lock()
+	defer s.apiMu.Unlock()
+	return s.api
+}
 
 // ServeApi serves the API on the listener socket f, such as one handed over, and
 // closes f. A handover also uses it to bring the API back after an abort.
@@ -328,7 +334,9 @@ func (s *Server) ServeApi(f *os.File) error {
 		_ = ln.Close()
 		return err
 	}
+	s.apiMu.Lock()
 	s.api = api
+	s.apiMu.Unlock()
 	return nil
 }
 
