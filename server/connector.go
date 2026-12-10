@@ -281,17 +281,30 @@ func (c *Connector) AcceptConnection(conn net.Conn) {
 }
 
 func (c *Connector) acceptConnections(ln net.Listener, metricsPeriod time.Duration) {
-	//noinspection GoUnhandledErrorResult
-	defer ln.Close()
-
-	c.sessMu.Lock()
-	if c.stopped {
-		c.sessMu.Unlock()
+	done, ok := c.registerListener(ln)
+	if !ok {
+		_ = ln.Close()
 		return
 	}
-	done := make(chan struct{})
+	c.acceptLoop(ln, done, metricsPeriod)
+}
+
+// registerListener makes ln the listener StopAccepting stops; false once stopped.
+func (c *Connector) registerListener(ln net.Listener) (done chan struct{}, ok bool) {
+	c.sessMu.Lock()
+	defer c.sessMu.Unlock()
+	if c.stopped {
+		return nil, false
+	}
+	done = make(chan struct{})
 	c.listener, c.acceptDone = ln, done
-	c.sessMu.Unlock()
+	return done, true
+}
+
+// acceptLoop accepts on ln, registered with done, until ctx ends or StopAccepting.
+func (c *Connector) acceptLoop(ln net.Listener, done chan struct{}, metricsPeriod time.Duration) {
+	//noinspection GoUnhandledErrorResult
+	defer ln.Close()
 	defer close(done)
 
 	if metricsPeriod > 0 {
@@ -311,7 +324,7 @@ func (c *Connector) acceptConnections(ln net.Listener, metricsPeriod time.Durati
 
 		conn, err := ln.Accept()
 		if err != nil {
-			if c.ctx.Err() != nil || c.isStopped() {
+			if c.ctx.Err() != nil || c.acceptStopped(ln) {
 				return
 			}
 			logrus.WithError(err).Error("Failed to accept connection")

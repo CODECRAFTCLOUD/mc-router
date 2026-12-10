@@ -188,49 +188,53 @@ func (c *Connector) OnCopyPhase(fn func(*Session)) {
 // to return. Unlike cancelling c.ctx, it leaves every handshake and session running.
 // It keeps one dup of the socket, so the socket stays open (a dup taken earlier with
 // ListenerFile keeps serving in the next process) and ResumeAccepting can reopen it.
-func (c *Connector) StopAccepting() {
+// When it cannot keep a dup it returns an error and this process keeps accepting.
+func (c *Connector) StopAccepting() error {
 	c.sessMu.Lock()
-	c.stopped = true
 	ln, done := c.listener, c.acceptDone
-	c.listener = nil
-	c.sessMu.Unlock()
 	if ln == nil {
-		return
+		defer c.sessMu.Unlock()
+		if c.stopped {
+			return nil
+		}
+		return errors.New("no game listener to stop")
 	}
 	kept, err := rawListenerFile(ln)
 	if err != nil {
-		logrus.WithError(err).Warn("Unable to keep a copy of the game listener; ResumeAccepting will fail")
+		c.sessMu.Unlock()
+		return fmt.Errorf("keeping a copy of the game listener: %w", err)
 	}
-	_ = ln.Close()
-	<-done
-	c.sessMu.Lock()
 	if c.keptListener != nil {
 		_ = c.keptListener.Close()
 	}
-	c.keptListener = kept
+	c.stopped, c.listener, c.keptListener = true, nil, kept
 	c.sessMu.Unlock()
+	_ = ln.Close()
+	<-done
+	return nil
 }
 
 // ResumeAccepting undoes StopAccepting: it reopens the kept listener, wrapped as
 // configured, and restarts the accept loop. For a handover that failed after the
-// listeners were sent but before the sessions were.
+// listeners were sent but before the sessions were. The new loop is registered before
+// it returns, so a StopAccepting right after it keeps the socket; on an error the dup
+// stays kept for another try.
 func (c *Connector) ResumeAccepting() error {
 	c.sessMu.Lock()
+	defer c.sessMu.Unlock()
 	kept := c.keptListener
-	c.keptListener = nil
-	c.sessMu.Unlock()
 	if kept == nil {
 		return errors.New("no listener kept by StopAccepting")
 	}
-	defer kept.Close()
 	raw, err := net.FileListener(kept)
 	if err != nil {
 		return err
 	}
-	c.sessMu.Lock()
-	c.stopped = false
-	c.sessMu.Unlock()
-	go c.acceptConnections(c.wrapListener(raw), 0)
+	c.keptListener = nil
+	_ = kept.Close()
+	ln, done := c.wrapListener(raw), make(chan struct{})
+	c.stopped, c.listener, c.acceptDone = false, ln, done
+	go c.acceptLoop(ln, done, 0)
 	logrus.Info("Resumed accepting Minecraft client connections")
 	return nil
 }
@@ -239,6 +243,13 @@ func (c *Connector) isStopped() bool {
 	c.sessMu.Lock()
 	defer c.sessMu.Unlock()
 	return c.stopped
+}
+
+// acceptStopped reports whether StopAccepting has taken ln from its accept loop.
+func (c *Connector) acceptStopped(ln net.Listener) bool {
+	c.sessMu.Lock()
+	defer c.sessMu.Unlock()
+	return c.listener != ln
 }
 
 // WaitHandshakes waits up to timeout for every connection to reach the copy phase or
