@@ -8,9 +8,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,6 +24,9 @@ import (
 )
 
 var handoverSignals = []os.Signal{syscall.SIGUSR2}
+
+// testHook, set only by tests, runs at the named steps of runHandover (F2 review I3).
+var testHook func(step string, h *handoverOut)
 
 const (
 	readyTimeout = 60 * time.Second
@@ -50,34 +57,65 @@ func exchangeHello(conn *handover.Conn) (handover.Hello, int, error) {
 
 // handoverOut is one handover as the old process runs it.
 type handoverOut struct {
-	s    *server.Server
-	c    *server.Connector
-	conn *handover.Conn
-	proc *os.Process
+	s      *server.Server
+	c      *server.Connector
+	conn   *handover.Conn
+	proc   *os.Process
+	result string // --handover-result
+
+	exited chan struct{} // closed once watch has reaped proc; nothing else waits for it
+	killed atomic.Bool   // this process killed proc: the killer aborts, with the real reason
 
 	mu          sync.Mutex // serialises the sends; guards the fields below
 	stopSending bool
 	pairs, late int
-	stopped     bool     // StopAccepting succeeded: an abort resumes accepting
-	apiDown     bool     // the API server was shut down: an abort serves it again
-	apiKept     *os.File // a dup of the API listener for that
+	armed       bool          // the listeners are going over: the child's death aborts at once
+	stopped     bool          // StopAccepting succeeded: an abort resumes accepting
+	apiDown     bool          // the API server is being shut down: an abort serves it again
+	apiDone     chan struct{} // closed once that shutdown has returned
+	apiKept     *os.File      // a dup of the API listener for that
 	abortErr    error
+	finished    bool // the next process acked done: from here on nothing aborts
 
 	abortOnce sync.Once
 }
 
-// runHandover hands this process over to --handover-next. It returns nil once the
-// next process has acked; the caller then exits. On an error this process is still
-// serving everything it served before, except sessions already sent.
+// runHandover hands this process over to --handover-next and writes the outcome to
+// --handover-result for the install step (#1561). It returns nil once the next process
+// has acked; the caller then exits. On an error this process is still serving
+// everything it served before, except sessions already sent.
 func runHandover(ctx context.Context, s *server.Server, cfg *CliConfig) error {
-	t0 := time.Now()
-	h := &handoverOut{s: s, c: s.Connector()}
-	if err := h.start(cfg.HandoverNext); err != nil {
+	ok, err := handOver(ctx, s, cfg)
+	if err != nil {
+		writeResult(cfg.HandoverResult, "abort", "reason="+err.Error())
 		return err
+	}
+	writeResult(cfg.HandoverResult, "ok", ok)
+	return nil
+}
+
+// writeResult records a handover's outcome for the install step, one line:
+// "ok at=<unix ns> pid=<new pid> version=<new binary> from=<this binary>" or
+// "abort at=<unix ns> reason=<text>". The install step takes only a result newer than
+// its own start, by at.
+func writeResult(path, status, rest string) {
+	line := fmt.Sprintf("%s at=%d %s\n", status, time.Now().UnixNano(), strings.ReplaceAll(rest, "\n", " "))
+	if err := writeAtomic(path, line); err != nil {
+		logrus.WithError(err).WithField("path", path).Warn("Could not write the handover result; the install step waits for it until its cap")
+	}
+}
+
+// handOver runs the old process's side; it returns the ok result's fields.
+func handOver(ctx context.Context, s *server.Server, cfg *CliConfig) (string, error) {
+	t0 := time.Now()
+	h := &handoverOut{s: s, c: s.Connector(), result: cfg.HandoverResult}
+	if err := h.start(cfg.HandoverNext); err != nil {
+		return "", err
 	}
 	defer h.conn.Close()
 
-	// Until the listeners are sent, nothing here has changed.
+	// Until the listeners are sent nothing here has changed, and the child's death shows
+	// as an error on the socket.
 	_ = h.conn.SetDeadline(time.Now().Add(readyTimeout))
 	theirs, v, err := exchangeHello(h.conn)
 	if err == nil {
@@ -85,8 +123,7 @@ func runHandover(ctx context.Context, s *server.Server, cfg *CliConfig) error {
 	}
 	_ = h.conn.SetDeadline(time.Time{})
 	if err != nil {
-		h.killChild()
-		return fmt.Errorf("the next process was not ready: %w", err)
+		return "", h.fail(fmt.Errorf("the next process was not ready: %w", err))
 	}
 
 	// Spec A5 and the F1 review rulings fix this order.
@@ -99,31 +136,16 @@ func runHandover(ctx context.Context, s *server.Server, cfg *CliConfig) error {
 		cancel()
 	}
 	if err := h.sendListeners(); err != nil {
-		h.giveUp()
-		return fmt.Errorf("sending the listeners: %w", err)
+		return "", h.fail(fmt.Errorf("sending the listeners: %w", err))
 	}
-	h.mu.Lock()
-	err = h.c.StopAccepting()
-	h.stopped = err == nil
-	h.mu.Unlock()
-	if err != nil {
-		h.giveUp()
-		return fmt.Errorf("stopping the accept loop: %w", err)
+	if testHook != nil {
+		testHook("before-stop", h)
 	}
-
-	apiDone := make(chan struct{})
-	if api := s.Api(); api != nil {
-		h.mu.Lock()
-		h.apiDown = true
-		h.mu.Unlock()
-		go func() {
-			defer close(apiDone)
-			sctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
-			defer cancel()
-			_ = api.Shutdown(sctx)
-		}()
-	} else {
-		close(apiDone)
+	if err := h.stop(); err != nil {
+		return "", h.fail(err)
+	}
+	if testHook != nil {
+		testHook("after-stop", h)
 	}
 
 	pauseStart := time.Now()
@@ -145,23 +167,23 @@ func runHandover(ctx context.Context, s *server.Server, cfg *CliConfig) error {
 	h.mu.Unlock()
 	if err == nil {
 		_ = h.conn.SetDeadline(time.Now().Add(ackTimeout))
-		_, err = h.conn.RecvDone()
-		if err != nil {
+		if _, err = h.conn.RecvDone(); err != nil {
 			err = fmt.Errorf("no ack from the next process: %w", err)
 		}
 	}
-	if err != nil {
-		h.abort(err)
-		return err
+	if err == nil {
+		err = h.finish()
 	}
-	<-apiDone
-	_ = h.proc.Release()
+	if err != nil {
+		return "", h.fail(err)
+	}
+	<-h.apiDone
 	logrus.Infof("HANDOVER_OUT version=%s to=%s protocol=%d pairs=%d late=%d unfinished=%d ms=%d",
 		version, theirs.BinaryVersion, v, pairs, late, unfinished, time.Since(t0).Milliseconds())
-	return nil
+	return fmt.Sprintf("pid=%d version=%s from=%s", h.proc.Pid, theirs.BinaryVersion, version), nil
 }
 
-// start runs next with the other end of a new socketpair as fd 3.
+// start runs next with the other end of a new socketpair as fd 3, and watches it.
 func (h *handoverOut) start(next string) error {
 	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -178,7 +200,27 @@ func (h *handoverOut) start(next string) error {
 		_ = h.conn.Close()
 		return fmt.Errorf("starting %s: %w", next, err)
 	}
+	h.exited = make(chan struct{})
+	go h.watch()
 	return nil
+}
+
+// watch reaps the next process. Once the listeners are going over, its death aborts at
+// once (F2 review I1): in the tail nothing else here touches the socket for up to 65 s,
+// while nobody accepts and the API is down. Before that, the socket shows the death.
+func (h *handoverOut) watch() {
+	st, err := h.proc.Wait()
+	close(h.exited)
+	h.mu.Lock()
+	armed := h.armed
+	h.mu.Unlock()
+	if !armed || h.killed.Load() {
+		return
+	}
+	if err == nil {
+		err = fmt.Errorf("the next process exited: %v", st)
+	}
+	h.abort(err)
 }
 
 // killChild stops the next process before this end of the socket closes, so it never
@@ -189,17 +231,9 @@ func (h *handoverOut) killChild() {
 }
 
 func (h *handoverOut) killProc() {
+	h.killed.Store(true)
 	_ = h.proc.Kill()
-	_, _ = h.proc.Wait()
-}
-
-// giveUp undoes a handover that failed before StopAccepting.
-func (h *handoverOut) giveUp() {
-	h.c.OnCopyPhase(nil)
-	h.killChild()
-	if h.apiKept != nil {
-		_ = h.apiKept.Close()
-	}
+	<-h.exited
 }
 
 // sendListeners sends dups of the game and API listeners and closes the local copies
@@ -215,17 +249,49 @@ func (h *handoverOut) sendListeners() error {
 			_ = f.Close()
 		}
 	}()
+	var kept *os.File
 	if api := h.s.Api(); api != nil {
 		f, err := api.ListenerFile()
 		if err != nil {
 			return fmt.Errorf("API listener: %w", err)
 		}
 		files, names = append(files, f), append(names, "api")
-		if h.apiKept, err = api.ListenerFile(); err != nil {
+		if kept, err = api.ListenerFile(); err != nil {
 			return fmt.Errorf("API listener: %w", err)
 		}
 	}
+	h.mu.Lock()
+	h.apiKept, h.armed = kept, true
+	h.mu.Unlock()
 	return h.conn.SendListeners(files, names)
+}
+
+// stop stops accepting and starts the API shutdown in one step under h.mu, so an abort
+// finds both done or neither and always serves the API again (F2 review I3).
+func (h *handoverOut) stop() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.abortErr != nil {
+		return h.abortErr
+	}
+	if err := h.c.StopAccepting(); err != nil {
+		return fmt.Errorf("stopping the accept loop: %w", err)
+	}
+	h.stopped = true
+	h.apiDone = make(chan struct{})
+	api := h.s.Api()
+	if api == nil {
+		close(h.apiDone)
+		return nil
+	}
+	h.apiDown = true
+	go func() {
+		defer close(h.apiDone)
+		sctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
+		defer cancel()
+		_ = api.Shutdown(sctx)
+	}()
+	return nil
 }
 
 // lateSession is the OnCopyPhase hook: a session that reached the copy phase after
@@ -305,11 +371,11 @@ func (h *handoverOut) sendChunk(chunk []server.PausedSession) (taken bool, err e
 }
 
 // waitHandshakes waits up to handshakeTail for the handshakes this process still
-// holds, and stops waiting at an abort.
+// holds, and stops waiting within 100 ms of an abort.
 func (h *handoverOut) waitHandshakes() int {
 	deadline := time.Now().Add(handshakeTail)
 	for {
-		n := h.c.WaitHandshakes(min(time.Second, time.Until(deadline)))
+		n := h.c.WaitHandshakes(min(100*time.Millisecond, time.Until(deadline)))
 		if n == 0 || h.aborted() || !time.Now().Before(deadline) {
 			return n
 		}
@@ -323,34 +389,69 @@ func (h *handoverOut) aborted() bool {
 	return h.abortErr != nil
 }
 
-// abort undoes a handover that failed after the listeners were sent (F1 review N3):
-// first stop sending, so no session is paused again for a dead child, then accept and
-// serve the API again. Failing to accept again is fatal: the pod must restart rather
-// than stay Ready while it accepts nothing.
+// finish ends the handover once the ack is in, unless the next process died first and
+// an abort already took everything back.
+func (h *handoverOut) finish() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.abortErr == nil {
+		h.finished = true
+	}
+	return h.abortErr
+}
+
+// fail aborts with err and returns the reason of the abort that ran, which may be an
+// earlier one (the child's death seen by watch).
+func (h *handoverOut) fail(err error) error {
+	h.abort(err)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.abortErr != nil {
+		return h.abortErr
+	}
+	return err
+}
+
+// abort undoes a handover (F1 review N3): first stop sending, so no session is paused
+// again for a dead child, then accept and serve the API again. Failing to accept again
+// is fatal: the pod must restart rather than stay Ready while it accepts nothing.
+// sendListeners, stop and finish change their fields under h.mu, so abort sees each
+// step whole (F2 review I3).
 func (h *handoverOut) abort(reason error) {
 	h.abortOnce.Do(func() {
 		h.mu.Lock()
+		if h.finished {
+			h.mu.Unlock()
+			return
+		}
 		h.stopSending, h.abortErr = true, reason
 		stopped, apiDown, apiKept := h.stopped, h.apiDown, h.apiKept
 		h.apiKept = nil
 		h.mu.Unlock()
 		h.c.OnCopyPhase(nil)
 		h.killChild()
+		if g := h.s.Guard(); g != nil {
+			g.ResumeSaves()
+		}
 		if stopped {
 			if err := h.c.ResumeAccepting(); err != nil {
-				logrus.Errorf("HANDOVER_ABORT reason=%v; accepting again failed: %v", reason, err)
-				os.Exit(1)
+				h.fatal(reason, "accepting again failed", err)
 			}
 		}
 		if apiDown {
 			if err := h.s.ServeApi(apiKept); err != nil {
-				logrus.Errorf("HANDOVER_ABORT reason=%v; serving the API again failed: %v", reason, err)
-				os.Exit(1)
+				h.fatal(reason, "serving the API again failed", err)
 			}
 		} else if apiKept != nil {
 			_ = apiKept.Close()
 		}
 	})
+}
+
+func (h *handoverOut) fatal(reason error, what string, err error) {
+	logrus.Errorf("HANDOVER_ABORT reason=%v; %s: %v", reason, what, err)
+	writeResult(h.result, "abort", fmt.Sprintf("reason=%v; %s: %v", reason, what, err))
+	os.Exit(1)
 }
 
 // adopt runs a process started with --adopt-fd: it takes over the listeners and the
@@ -395,9 +496,18 @@ func adopt(ctx context.Context, cfg *CliConfig, fd int, wg *sync.WaitGroup) *ser
 		logrus.Fatal("handover: no game listener")
 	}
 
+	// The API serves at once: it does not depend on the bot-join state (F2 review M2).
+	if api != nil {
+		if err := s.ServeApi(api); err != nil {
+			logrus.WithError(err).Fatal("handover: could not serve the API")
+		}
+	}
 	// Accepting waits for the bot-join reload (F1 ruling 4); adopting the sessions,
-	// which the old process has already paused, does not.
+	// which the old process has already paused, does not. Added to wg here, not in the
+	// goroutine, so a SIGINT's wg.Wait waits for Run (F2 review M8).
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		if g := s.Guard(); g != nil {
 			rctx, cancel := context.WithTimeout(ctx, storeTimeout)
 			if err := g.Reload(rctx); err != nil {
@@ -406,28 +516,24 @@ func adopt(ctx context.Context, cfg *CliConfig, fd int, wg *sync.WaitGroup) *ser
 			cancel()
 		}
 		s.Connector().UseInheritedListener(game)
-		wg.Go(s.Run)
-		if api != nil {
-			if err := s.ServeApi(api); err != nil {
-				logrus.WithError(err).Error("handover: could not serve the API")
-			}
-		}
+		s.Run()
 	}()
 	go receiveSessions(conn, s, cfg, theirs, v)
 	return s
 }
 
-// receiveSessions adopts every batch until done, then acks and takes the pidfile.
+// receiveSessions adopts every batch until done, then acks and takes the pidfile. This
+// process writes the pidfile only once it is the router (F2 review I4): after the done
+// ack, or when the old process died mid-handover. On an error of its own it exits
+// non-zero and leaves the pidfile alone; the old process sees the death and aborts.
 func receiveSessions(conn *handover.Conn, s *server.Server, cfg *CliConfig, theirs handover.Hello, v int) {
 	defer conn.Close()
-	// it holds the listeners: from here on it is the router, also if the old one died
-	defer writePidfile(cfg.HandoverPidfile)
 	pairs := 0
 	var mainBatchIn time.Time
 	for {
 		kind, err := conn.Next()
 		if err != nil {
-			logrus.WithError(err).Error("handover: the old process stopped before it was done; serving on")
+			takeOver(cfg, "handover: the old process stopped before it was done", err)
 			return
 		}
 		switch kind {
@@ -441,7 +547,7 @@ func receiveSessions(conn *handover.Conn, s *server.Server, cfg *CliConfig, thei
 				for _, p := range batch {
 					p.Close()
 				}
-				logrus.WithError(err).Error("handover: receiving sessions; serving on")
+				takeOver(cfg, "handover: receiving sessions", err)
 				return
 			}
 			for _, p := range batch {
@@ -461,9 +567,10 @@ func receiveSessions(conn *handover.Conn, s *server.Server, cfg *CliConfig, thei
 				err = conn.SendDone(handover.Done{})
 			}
 			if err != nil {
-				logrus.WithError(err).Error("handover: finishing; serving on")
+				takeOver(cfg, "handover: finishing", err)
 				return
 			}
+			writePidfile(cfg.HandoverPidfile)
 			pause := time.Duration(0)
 			if !mainBatchIn.IsZero() {
 				pause = mainBatchIn.Sub(d.PauseStart)
@@ -472,8 +579,26 @@ func receiveSessions(conn *handover.Conn, s *server.Server, cfg *CliConfig, thei
 				version, theirs.BinaryVersion, v, pairs, float64(pause.Microseconds())/1000)
 			return
 		default:
-			logrus.WithField("kind", kind).Error("handover: unexpected message; serving on")
-			return
+			conn.Discard()
+			logrus.WithField("kind", kind).Fatal("handover: unexpected message")
 		}
 	}
+}
+
+// takeOver ends a handover that broke off. When the old process died (its end of the
+// socket closed) this process holds the listeners: it serves on as the router and takes
+// the pidfile. Any other error is this process's own, and it exits.
+func takeOver(cfg *CliConfig, what string, err error) {
+	if !oldGone(err) {
+		logrus.WithError(err).Fatal(what)
+	}
+	logrus.WithError(err).Error(what + "; serving on")
+	writePidfile(cfg.HandoverPidfile)
+}
+
+// oldGone reports whether err is the old process's end of the socket closing: the old
+// process closes it only after it killed this one, so here it means it died.
+func oldGone(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }

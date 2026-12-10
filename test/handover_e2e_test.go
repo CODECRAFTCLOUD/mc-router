@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/itzg/mc-router/handover"
 	"github.com/pires/go-proxyproto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -52,7 +53,7 @@ func TestMain(m *testing.M) {
 }
 
 // build returns a binary built once per run: "v1" or "v2" (mc-router with that
-// version) or "fakechild".
+// version), "fakechild" or "supervisor".
 func build(t *testing.T, name string) string {
 	t.Helper()
 	bins.once.Do(func() {
@@ -63,6 +64,7 @@ func build(t *testing.T, name string) string {
 			{"v1", "./cmd/mc-router", "-X main.version=v1"},
 			{"v2", "./cmd/mc-router", "-X main.version=v2"},
 			{"fakechild", "./test/testdata/fakechild", ""},
+			{"supervisor", "./cmd/mc-router-supervisor", ""},
 		} {
 			cmd := exec.Command("go", "build", "-buildvcs=false", "-ldflags", b[2], "-o", filepath.Join(bins.dir, b[0]), b[1])
 			cmd.Dir = ".."
@@ -125,10 +127,10 @@ func joinParts(name string) (handshake, loginStart []byte) {
 }
 
 type router struct {
-	t                         *testing.T
-	dir, next, pidfile, logAt string
-	game, api                 string
-	seen                      sync.Map // every router pid, for cleanup
+	t                                 *testing.T
+	dir, next, pidfile, result, logAt string
+	game, api                         string
+	seen                              sync.Map // every router pid, for cleanup
 }
 
 func freeAddr(t *testing.T) string {
@@ -143,9 +145,21 @@ func freeAddr(t *testing.T) string {
 // test client comes from one address).
 func startRouter(t *testing.T, bin string, extra ...string) *router {
 	t.Helper()
+	return startRouterUnder(t, "", bin, extra...)
+}
+
+// startSupervised runs bin under the supervisor, as the image's entrypoint does.
+func startSupervised(t *testing.T, bin string, extra ...string) *router {
+	t.Helper()
+	return startRouterUnder(t, build(t, "supervisor"), bin, extra...)
+}
+
+// startRouterUnder runs bin, or supervisor with bin under it.
+func startRouterUnder(t *testing.T, supervisor, bin string, extra ...string) *router {
+	t.Helper()
 	dir := t.TempDir()
 	r := &router{t: t, dir: dir, next: filepath.Join(dir, "next"), pidfile: filepath.Join(dir, "router.pid"),
-		logAt: filepath.Join(dir, "router.log"), game: freeAddr(t), api: freeAddr(t)}
+		result: filepath.Join(dir, "handover.result"), logAt: filepath.Join(dir, "router.log"), game: freeAddr(t), api: freeAddr(t)}
 	routes := filepath.Join(dir, "routes.json")
 	require.NoError(t, os.WriteFile(routes, fmt.Appendf(nil, `{"mappings":{%q:%q}}`, host, startBackend(t)), 0o644))
 	logf, err := os.Create(r.logAt)
@@ -153,9 +167,13 @@ func startRouter(t *testing.T, bin string, extra ...string) *router {
 	defer logf.Close()
 	_, port, _ := net.SplitHostPort(r.game)
 	args := append([]string{"--port=" + port, "--api-binding=" + r.api, "--routes-config=" + routes,
-		"--handover-next=" + r.next, "--handover-pidfile=" + r.pidfile,
+		"--handover-next=" + r.next, "--handover-pidfile=" + r.pidfile, "--handover-result=" + r.result,
 		"--connection-rate-limit=0", "--conn-rate-limit-per-ip=0",
 		"--receive-proxy-protocol", "--trusted-proxies=127.0.0.0/8", "--use-proxy-protocol"}, extra...)
+	if supervisor != "" {
+		args = append([]string{"--pidfile=" + r.pidfile, "--current=" + filepath.Join(dir, "current"), "--", bin}, args...)
+		bin = supervisor
+	}
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	require.NoError(t, cmd.Start())
@@ -167,8 +185,10 @@ func startRouter(t *testing.T, bin string, extra ...string) *router {
 			t.Logf("router log:\n%s", r.log())
 		}
 	})
-	require.Eventually(t, func() bool { return r.pid() == cmd.Process.Pid && r.apiUp() == nil },
-		20*time.Second, 50*time.Millisecond, "router did not start; log:\n%s", r.log())
+	require.Eventually(t, func() bool {
+		pid := r.pid()
+		return (pid == cmd.Process.Pid || supervisor != "" && pid != 0) && r.apiUp() == nil
+	}, 20*time.Second, 50*time.Millisecond, "router did not start; log:\n%s", r.log())
 	return r
 }
 
@@ -177,6 +197,12 @@ func (r *router) killAll() {
 		_ = syscall.Kill(pid.(int), syscall.SIGKILL)
 		return true
 	})
+}
+
+// handoverResult is the last handover's outcome line; "" when there is none.
+func (r *router) handoverResult() string {
+	b, _ := os.ReadFile(r.result)
+	return string(b)
 }
 
 func (r *router) log() string {
@@ -431,8 +457,9 @@ func TestHandoverLateSession(t *testing.T) {
 func abortKeepsServing(t *testing.T, r *router, old int, a net.Conn) {
 	t.Helper()
 	r.waitLog("HANDOVER_ABORT")
-	assert.Equal(t, old, r.pid())
+	assert.Equal(t, old, r.pid(), "the pidfile must still name the old process")
 	assert.False(t, gone(old))
+	assert.True(t, strings.HasPrefix(r.handoverResult(), "abort "), "result %q", r.handoverResult())
 	echoes(t, a, []byte("alice untouched by the abort"))
 	r.join("bob")
 	require.NoError(t, r.apiUp())
@@ -465,4 +492,190 @@ func TestHandoverBackToPreviousVersion(t *testing.T) {
 	r.handover(build(t, "v2"))
 	r.waitLog("HANDOVER_IN version=v2 from=v1")
 	echoes(t, a, []byte("alice on v2 again"))
+}
+
+// F2 review I1: the next process takes the listeners and dies while the old one waits
+// for a handshake it holds. The old process must notice at once, not when the tail
+// ends: a join is served and the API answers within 1 s of the death.
+func TestHandoverChildDiesInTheTail(t *testing.T) {
+	childPid := filepath.Join(t.TempDir(), "child.pid")
+	t.Setenv("ZD_FAKECHILD_MODE", "hold")
+	t.Setenv("ZD_FAKECHILD_PID", childPid)
+	r := startRouter(t, build(t, "v1"))
+	held := r.dial()
+	hs, login := joinParts("held")
+	_, err := held.Write(hs)
+	require.NoError(t, err)
+	time.Sleep(200 * time.Millisecond) // the old process holds this handshake, so its tail waits
+
+	r.install(build(t, "fakechild"))
+	old := r.signal()
+	var pid int
+	require.Eventually(t, func() bool {
+		b, err := os.ReadFile(childPid)
+		pid, _ = strconv.Atoi(string(b))
+		return err == nil && pid > 0
+	}, 10*time.Second, 10*time.Millisecond, "the next process never took the listeners; log:\n%s", r.log())
+	require.Eventually(t, func() bool { return r.apiUp() != nil }, 5*time.Second, 10*time.Millisecond,
+		"the old process never shut its API down, so it is not in the tail")
+	require.NoError(t, syscall.Kill(pid, syscall.SIGKILL))
+	died := time.Now()
+
+	require.Eventually(t, func() bool { return r.apiUp() == nil }, time.Second, 20*time.Millisecond,
+		"the API did not answer within 1 s of the next process's death; log:\n%s", r.log())
+	r.join("bob")
+	assert.Less(t, time.Since(died), time.Second, "a join was not served within 1 s of the death")
+
+	_, err = held.Write(login)
+	require.NoError(t, err)
+	echoes(t, held, []byte("the held join is served by the old process"))
+	r.waitLog("HANDOVER_ABORT")
+	assert.Equal(t, old, r.pid())
+	assert.True(t, strings.HasPrefix(r.handoverResult(), "abort "), "result %q", r.handoverResult())
+}
+
+// F2 review M10: a next process that speaks no protocol version in common is refused
+// by both sides, end to end.
+func TestHandoverRefusesAnIncompatibleChild(t *testing.T) {
+	t.Setenv("ZD_FAKECHILD_MODE", "v3")
+	r := startRouter(t, build(t, "v1"))
+	a := r.join("alice")
+	r.install(build(t, "fakechild"))
+	abortKeepsServing(t, r, r.signal(), a)
+	log := r.log()
+	assert.Contains(t, log, "HANDOVER_ABORT reason=the next process was not ready: no shared handover protocol: v1 (min 1, binary v1) and v3 (min 3, binary fakechild-v3)")
+	assert.Contains(t, log, "fakechild: no shared handover protocol")
+}
+
+// F2 review I4 and M2: this test plays the old process. The new process serves the API
+// as soon as it has the listeners; on an error of its own it exits non-zero and leaves
+// the pidfile naming the old process.
+func TestHandoverChildErrorKeepsThePidfile(t *testing.T) {
+	dir := t.TempDir()
+	pidfile, logAt := filepath.Join(dir, "router.pid"), filepath.Join(dir, "router.log")
+	self := strconv.Itoa(os.Getpid())
+	require.NoError(t, os.WriteFile(pidfile, []byte(self), 0o644))
+	routes := filepath.Join(dir, "routes.json")
+	require.NoError(t, os.WriteFile(routes, fmt.Appendf(nil, `{"mappings":{%q:%q}}`, host, startBackend(t)), 0o644))
+	game, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer game.Close()
+	api, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer api.Close()
+	gameF, err := game.(*net.TCPListener).File()
+	require.NoError(t, err)
+	apiF, err := api.(*net.TCPListener).File()
+	require.NoError(t, err)
+
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	theirs := os.NewFile(uintptr(fds[1]), "child")
+	ours, err := handover.NewConn(os.NewFile(uintptr(fds[0]), "old"))
+	require.NoError(t, err)
+	defer ours.Close()
+	logf, err := os.Create(logAt)
+	require.NoError(t, err)
+	defer logf.Close()
+	_, port, _ := net.SplitHostPort(game.Addr().String())
+	cmd := exec.Command(build(t, "v1"), "--port="+port, "--api-binding="+api.Addr().String(), "--routes-config="+routes,
+		"--handover-pidfile="+pidfile, "--handover-result="+filepath.Join(dir, "handover.result"), "--adopt-fd", "3")
+	cmd.ExtraFiles, cmd.Stdout, cmd.Stderr = []*os.File{theirs}, logf, logf
+	require.NoError(t, cmd.Start())
+	_ = theirs.Close()
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	logs := func() string { b, _ := os.ReadFile(logAt); return string(b) }
+
+	_ = ours.SetDeadline(time.Now().Add(20 * time.Second))
+	require.NoError(t, ours.SendHello(handover.Hello{Version: handover.ProtocolVersion, MinVersion: handover.MinProtocolVersion, BinaryVersion: "test-old"}))
+	_, err = ours.RecvHello()
+	require.NoError(t, err)
+	require.NoError(t, ours.RecvReady(), "log:\n%s", logs())
+	require.NoError(t, ours.SendListeners([]*os.File{gameF, apiF}, []string{"game", "api"}))
+	_ = gameF.Close()
+	_ = apiF.Close()
+	probe := &router{t: t, api: api.Addr().String()}
+	require.Eventually(t, func() bool { return probe.apiUp() == nil }, 5*time.Second, 20*time.Millisecond,
+		"the new process does not serve the API it was handed; log:\n%s", logs())
+
+	require.NoError(t, ours.SendReady()) // not a message the new process expects now
+	select {
+	case err := <-exited:
+		var ee *exec.ExitError
+		require.ErrorAs(t, err, &ee, "log:\n%s", logs())
+		assert.NotZero(t, ee.ExitCode())
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the new process served on after its own protocol error; log:\n%s", logs())
+	}
+	b, err := os.ReadFile(pidfile)
+	require.NoError(t, err)
+	assert.Equal(t, self, strings.TrimSpace(string(b)), "the pidfile must still name the old process")
+}
+
+// F2 review M10: the old process dies in the tail of a handover, under the real
+// supervisor. The next process serves on and takes the pidfile, and the supervisor's
+// restart, which finds the ports taken, does not loop.
+func TestHandoverOldDiesUnderTheSupervisor(t *testing.T) {
+	r := startSupervised(t, build(t, "v1"))
+	a := r.join("alice")
+	held := r.dial()
+	hs, _ := joinParts("held")
+	_, err := held.Write(hs)
+	require.NoError(t, err)
+	time.Sleep(200 * time.Millisecond) // keeps the old process in its tail
+
+	r.install(build(t, "v2"))
+	old := r.signal()
+	require.Eventually(t, func() bool { return strings.Count(r.log(), "Serving API requests") >= 2 },
+		20*time.Second, 10*time.Millisecond, "the next process never served the API; log:\n%s", r.log())
+	time.Sleep(500 * time.Millisecond) // alice went over in the main batch; the old process waits for held
+	require.NoError(t, syscall.Kill(old, syscall.SIGKILL))
+
+	var pid int
+	require.Eventually(t, func() bool { pid = r.pid(); return pid != 0 && pid != old && !gone(pid) },
+		10*time.Second, 20*time.Millisecond, "the next process did not take the pidfile; log:\n%s", r.log())
+	echoes(t, a, []byte("alice after the old process died"))
+	r.join("bob")
+	require.NoError(t, r.apiUp())
+	time.Sleep(3 * time.Second) // a restart loop shows by now
+	assert.LessOrEqual(t, strings.Count(r.log(), "SUPERVISOR_RESTART"), 1, "log:\n%s", r.log())
+	assert.Equal(t, pid, r.pid())
+	assert.False(t, gone(pid))
+}
+
+// F2 review I2 (#1561): the install step reports the handover's own result, at once,
+// and makes the binary /zd/current only after an ok.
+func TestInstallReportsTheHandoverResult(t *testing.T) {
+	r := startRouter(t, build(t, "v1"))
+	a := r.join("alice")
+	current := filepath.Join(r.dir, "current")
+	install := func(from string) (string, error) {
+		out, err := exec.Command(build(t, "supervisor"), "install", "--from="+from, "--to="+r.next,
+			"--current="+current, "--pidfile="+r.pidfile, "--result="+r.result).CombinedOutput()
+		return string(out), err
+	}
+
+	bad := filepath.Join(r.dir, "bad")
+	require.NoError(t, os.WriteFile(bad, []byte("#!/bin/sh\nexit 1\n"), 0o755))
+	t0 := time.Now()
+	out, err := install(bad)
+	require.Error(t, err, out)
+	assert.Contains(t, out, "INSTALL_FAIL the handover aborted:")
+	assert.Less(t, time.Since(t0), 20*time.Second)
+	_, err = os.Stat(current)
+	assert.True(t, os.IsNotExist(err), "an aborted handover's binary became %s", current)
+
+	old := r.pid()
+	out, err = install(build(t, "v2"))
+	require.NoError(t, err, out)
+	assert.Regexp(t, `INSTALL_OK old=`+strconv.Itoa(old)+` new=\d+ ms=\d+ version=v2`, out)
+	r.waitTakeover(old)
+	want, err := os.ReadFile(build(t, "v2"))
+	require.NoError(t, err)
+	got, err := os.ReadFile(current)
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(want, got), "%s is not the installed binary", current)
+	echoes(t, a, []byte("alice after the install"))
 }

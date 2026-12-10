@@ -41,6 +41,7 @@ type CliConfig struct {
 	// connections to the next binary.
 	HandoverNext    string `default:"/zd/next" usage:"The [path] of the binary that SIGUSR2 starts and hands this router's listeners and connections to"`
 	HandoverPidfile string `default:"/zd/router.pid" usage:"The [path] this process writes its pid to, on start and after it takes over in a handover"`
+	HandoverResult  string `default:"/zd/handover.result" usage:"The [path] a handover writes its outcome to (ok or abort), for the install step"`
 
 	ServerConfig server.Config `flatten:"true"`
 }
@@ -140,18 +141,22 @@ func takeAdoptFd(args []string) (int, []string) {
 	return fd, rest
 }
 
-// writePidfile records this process as the live router, through a temp file and a
-// rename so a reader never sees a partial pid.
+// writePidfile records this process as the live router.
 func writePidfile(path string) {
-	if path == "" {
-		return
-	}
-	tmp := path + ".tmp"
-	err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o644)
-	if err == nil {
-		err = os.Rename(tmp, path)
-	}
-	if err != nil {
+	if err := writeAtomic(path, strconv.Itoa(os.Getpid())); err != nil {
 		logrus.WithError(err).WithField("pidfile", path).Warn("Could not write the pidfile; an in-place upgrade cannot find this process")
 	}
+}
+
+// writeAtomic writes data to path through a temp file and a rename, so a reader never
+// sees a partial file. An empty path writes nothing.
+func writeAtomic(path, data string) error {
+	if path == "" {
+		return nil
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(data), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
