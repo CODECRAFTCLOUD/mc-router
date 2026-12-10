@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -91,6 +92,8 @@ type Guard struct {
 
 	loaded     chan struct{} // closed once Run's first settings poll has returned
 	loadedOnce sync.Once
+
+	savesStopped atomic.Bool // SaveNow ran for a handover: Run's periodic saves stop
 }
 
 // New panics when cfg.Node is empty: every replica would then share one state
@@ -129,7 +132,7 @@ func (g *Guard) Run(ctx context.Context) {
 		case <-tick.C:
 			g.tick(ctx)
 		case <-save.C:
-			g.save(ctx)
+			g.periodicSave(ctx)
 		case <-poll.C:
 			g.poll(ctx)
 		}
@@ -457,7 +460,22 @@ func (g *Guard) save(ctx context.Context) error {
 
 // SaveNow runs the save cycle at once and returns a failed write. A handover calls
 // it before it gives its listeners away, so the next process restores this state.
-func (g *Guard) SaveNow(ctx context.Context) error { return g.save(ctx) }
+// It also stops the periodic saves: the old process's detector decays through the
+// handover's tail and must not overwrite the state the next process restored.
+func (g *Guard) SaveNow(ctx context.Context) error {
+	g.savesStopped.Store(true)
+	return g.save(ctx)
+}
+
+// ResumeSaves undoes SaveNow's stop, for a handover that aborted.
+func (g *Guard) ResumeSaves() { g.savesStopped.Store(false) }
+
+// periodicSave is Run's 10 s save, skipped after SaveNow until ResumeSaves.
+func (g *Guard) periodicSave(ctx context.Context) {
+	if !g.savesStopped.Load() {
+		g.save(ctx)
+	}
+}
 
 // Reload is for a process taking over in a handover, before it accepts: it reads the
 // settings key again, restores every routed server this node saved state for (the

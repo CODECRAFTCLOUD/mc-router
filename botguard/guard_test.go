@@ -741,6 +741,22 @@ func TestGuardSaveNowWritesStateAndReportsAFailedWrite(t *testing.T) {
 	assert.Error(t, f.g.SaveNow(t.Context()))
 }
 
+// F2 review M3: after SaveNow the old process stops its periodic saves, so its decaying
+// detector does not overwrite what the next process restored; an abort turns them back on.
+func TestGuardSaveNowStopsPeriodicSavesUntilResumed(t *testing.T) {
+	f, mr := newGuard(t)
+	f.warm(t, gid)
+	key := "state:mc-router:node-a:" + gid
+	require.NoError(t, f.g.SaveNow(t.Context()))
+	mr.Del(key)
+	f.g.periodicSave(t.Context())
+	assert.False(t, mr.Exists(key), "a periodic save ran after SaveNow")
+
+	f.g.ResumeSaves()
+	f.g.periodicSave(t.Context())
+	assert.True(t, mr.Exists(key), "periodic saves did not come back after ResumeSaves")
+}
+
 // A process taking over in a handover reloads before it accepts: the attack the old
 // process saved holds before the first join, and the settings key is read again.
 func TestGuardReloadRestoresSavedStateBeforeAnyJoin(t *testing.T) {
