@@ -134,6 +134,10 @@ type router struct {
 	seen                              sync.Map // every router pid, for cleanup
 }
 
+// pickAddr picks the router's game and API addresses; a test replaces it to force a
+// collision.
+var pickAddr = freeAddr
+
 func freeAddr(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -155,12 +159,25 @@ func startSupervised(t *testing.T, bin string, extra ...string) *router {
 	return startRouterUnder(t, build(t, "supervisor"), bin, extra...)
 }
 
-// startRouterUnder runs bin, or supervisor with bin under it.
+// startRouterUnder runs bin, or supervisor with bin under it. A port freeAddr picked
+// can be taken before the router binds it, so a start that reports the address in use
+// is tried again on fresh ports.
 func startRouterUnder(t *testing.T, supervisor, bin string, extra ...string) *router {
+	t.Helper()
+	for try := 1; ; try++ {
+		if r := tryStartRouter(t, supervisor, bin, extra...); r != nil {
+			return r
+		}
+		require.Less(t, try, 5, "the router found its ports taken %d times", try)
+	}
+}
+
+// tryStartRouter returns the started router, or nil after a bind failure.
+func tryStartRouter(t *testing.T, supervisor, bin string, extra ...string) *router {
 	t.Helper()
 	dir := t.TempDir()
 	r := &router{t: t, dir: dir, next: filepath.Join(dir, "next"), pidfile: filepath.Join(dir, "router.pid"),
-		result: filepath.Join(dir, "handover.result"), logAt: filepath.Join(dir, "router.log"), game: freeAddr(t), api: freeAddr(t)}
+		result: filepath.Join(dir, "handover.result"), logAt: filepath.Join(dir, "router.log"), game: pickAddr(t), api: pickAddr(t)}
 	routes := filepath.Join(dir, "routes.json")
 	require.NoError(t, os.WriteFile(routes, fmt.Appendf(nil, `{"mappings":{%q:%q}}`, host, startBackend(t)), 0o644))
 	logf, err := os.Create(r.logAt)
@@ -186,11 +203,17 @@ func startRouterUnder(t *testing.T, supervisor, bin string, extra ...string) *ro
 			t.Logf("router log:\n%s", r.log())
 		}
 	})
-	require.Eventually(t, func() bool {
-		pid := r.pid()
-		return (pid == cmd.Process.Pid || supervisor != "" && pid != 0) && r.apiUp() == nil
-	}, 20*time.Second, 50*time.Millisecond, "router did not start; log:\n%s", r.log())
-	return r
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if pid := r.pid(); (pid == cmd.Process.Pid || supervisor != "" && pid != 0) && r.apiUp() == nil {
+			return r
+		}
+		if strings.Contains(r.log(), "address already in use") {
+			t.Logf("router ports taken, starting again; log:\n%s", r.log())
+			r.killAll()
+			return nil
+		}
+		require.False(t, time.Now().After(deadline), "router did not start; log:\n%s", r.log())
+	}
 }
 
 func (r *router) killAll() {
@@ -753,4 +776,24 @@ func TestInstallReportsTheHandoverResult(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, bytes.Equal(want, got), "%s is not the installed binary", current)
 	echoes(t, a, []byte("alice after the install"))
+}
+
+// Controller ruling on the e2e flake: freeAddr closes the port it picked before the
+// router binds it, so another process can take it. The harness starts the router again
+// on fresh ports when it reports the address in use.
+func TestStartRouterRetriesWhenAPortIsTaken(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer taken.Close()
+	picks := 0
+	pickAddr = func(t *testing.T) string {
+		if picks++; picks == 2 { // the first API address
+			return taken.Addr().String()
+		}
+		return freeAddr(t)
+	}
+	t.Cleanup(func() { pickAddr = freeAddr })
+	r := startRouter(t, build(t, "v1"))
+	assert.NotEqual(t, taken.Addr().String(), r.api)
+	r.join("alice")
 }
