@@ -103,6 +103,8 @@ func supervise(argv []string, pidfile, current string) int {
 	}()
 
 	fromCurrent := map[int]time.Time{} // routers started from current, with their start
+	mine := map[int]bool{child: true}  // live routers this supervisor started
+	adopted := 0                       // the last router taken over by a handover
 	quick, useImage := 0, false
 	code := 0
 	for {
@@ -132,6 +134,13 @@ func supervise(argv []string, pidfile, current string) int {
 			// a router taking over in a handover is ours only once the old one has
 			// exited, so it gets the signal now (F2 review M5)
 			forward(sig, routers(pidfile)...)
+		}
+		delete(mine, pid)
+		// a live router in the pidfile that this supervisor did not start came by a
+		// handover: crashes of /zd/current from before it no longer count (#1562)
+		if live, err := readPid(pidfile); err == nil && live != adopted && !mine[live] && syscall.Kill(live, 0) == nil {
+			adopted, quick = live, 0
+			log.Printf("SUPERVISOR adopted pid=%d by handover", live)
 		}
 		if at, ok := fromCurrent[pid]; ok {
 			delete(fromCurrent, pid)
@@ -165,6 +174,7 @@ func supervise(argv []string, pidfile, current string) int {
 			continue
 		}
 		log.Printf("SUPERVISOR_RESTART binary=%s pid=%d", bin, next)
+		mine[next] = true
 		if bin != image {
 			fromCurrent[next] = time.Now()
 		}

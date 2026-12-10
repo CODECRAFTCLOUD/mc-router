@@ -117,6 +117,31 @@ func helper(mode string) {
 		case <-time.After(10 * time.Second):
 			os.Exit(1)
 		}
+	case "old-dies": // the image's router: dies non-zero while a router it started takes over
+		if _, err := os.Stat(marker); err == nil {
+			os.Exit(0) // run again after a fallback to the image: end the test
+		}
+		_ = os.WriteFile(marker, []byte("ran"), 0o644)
+		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
+		spawn("takeover-1")
+		os.Exit(1)
+	case "takeover-1": // serves once its parent died; later hands over to takeover-2 and exits 0
+		orphaned()
+		time.Sleep(300 * time.Millisecond) // the supervisor saw the old router die while it held the pidfile
+		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
+		time.Sleep(1500 * time.Millisecond) // a restart from current crashes meanwhile, as on EADDRINUSE
+		spawn("takeover-2")
+		for {
+			if pid, err := readPid(pidfile); err == nil && pid != os.Getpid() {
+				os.Exit(0)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	case "takeover-2": // takes the pidfile, then crashes once its parent has exited
+		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
+		orphaned()
+		time.Sleep(300 * time.Millisecond)
+		os.Exit(1)
 	case "exit1": // a router that crashes
 		os.Exit(1)
 	case "fail-once": // crashes the first time, runs clean when restarted
@@ -386,4 +411,34 @@ func TestInstallStopsWhenTheOldRouterDiesWithoutAResult(t *testing.T) {
 	assert.Less(t, time.Since(t0), 5*time.Second, "install waited on a dead router")
 	_, err = os.Stat(current)
 	assert.True(t, os.IsNotExist(err))
+}
+
+// Controller ruling on M6: a router that arrived by handover resets the quick-crash
+// count, so crashes of /zd/current before it do not add to crashes after it.
+func TestQuickCrashCountResetsWhenARouterTakesOverByHandover(t *testing.T) {
+	dir := t.TempDir()
+	pidfile, marker, current := filepath.Join(dir, "router.pid"), filepath.Join(dir, "marker"), filepath.Join(dir, "current")
+	counter := filepath.Join(dir, "runs")
+	// runs 1-3 crash at once, run 4 exits clean
+	script := fmt.Sprintf("#!/bin/sh\nn=$(cat %[1]s 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > %[1]s\n[ \"$n\" -ge 4 ] && exit 0\nexit 1\n", counter)
+	require.NoError(t, os.WriteFile(current, []byte(script), 0o755))
+	t.Setenv("ZD_HELPER", "old-dies")
+	t.Setenv("ZD_PIDFILE", pidfile)
+	t.Setenv("ZD_MARKER", marker)
+	var logs syncBuffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	done := make(chan int, 1)
+	go func() { done <- supervise(selfArgv(t), pidfile, current) }()
+	select {
+	case code := <-done:
+		assert.Equal(t, 0, code)
+	case <-time.After(20 * time.Second):
+		t.Fatalf("the supervisor never finished; log:\n%s", logs.String())
+	}
+	assert.NotContains(t, logs.String(), "SUPERVISOR_FALLBACK", "a crash from before the handover counted")
+	runs, err := os.ReadFile(counter)
+	require.NoError(t, err)
+	assert.Equal(t, "4", strings.TrimSpace(string(runs)), "log:\n%s", logs.String())
+	assert.Contains(t, logs.String(), "SUPERVISOR adopted pid=")
 }
