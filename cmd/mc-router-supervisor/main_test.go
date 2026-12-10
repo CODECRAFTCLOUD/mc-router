@@ -65,13 +65,18 @@ func helper(mode string) {
 		case <-time.After(10 * time.Second):
 			os.Exit(1)
 		}
-	case "usr2": // a router whose successor rewrites the pidfile on SIGUSR2
+	case "usr2", "usr2-abort": // a router that hands over on SIGUSR2 and writes the result
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGUSR2)
 		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
 		select {
 		case <-ch:
-			_ = os.WriteFile(pidfile, []byte("1"), 0o644)
+			time.Sleep(200 * time.Millisecond) // the handover takes a while
+			result := fmt.Sprintf("ok at=%d pid=4242 version=v9 from=v8\n", time.Now().UnixNano())
+			if mode == "usr2-abort" {
+				result = fmt.Sprintf("abort at=%d reason=the next process was not ready: EOF\n", time.Now().UnixNano())
+			}
+			_ = os.WriteFile(os.Getenv("ZD_RESULT"), []byte(result), 0o644)
 			os.Exit(0)
 		case <-time.After(10 * time.Second):
 			os.Exit(1)
@@ -161,20 +166,29 @@ func TestSuperviseForwardsTermToPidInPidfile(t *testing.T) {
 	}
 }
 
+// startUsr2 runs a helper router that hands over on SIGUSR2 and writes result.
+func startUsr2(t *testing.T, mode, pidfile, result string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command(selfArgv(t)[0])
+	cmd.Env = append(envWith("ZD_HELPER", mode), "ZD_PIDFILE="+pidfile, "ZD_RESULT="+result)
+	require.NoError(t, cmd.Start())
+	waitPidfile(t, pidfile)
+	return cmd
+}
+
 func TestInstallCopiesSelfAndSignalsPidfile(t *testing.T) {
 	dir := t.TempDir()
 	pidfile, to, current := filepath.Join(dir, "router.pid"), filepath.Join(dir, "next"), filepath.Join(dir, "current")
+	result := filepath.Join(dir, "handover.result")
 	require.NoError(t, os.WriteFile(to, []byte("old binary"), 0o755)) // replaced by rename, as a running binary must be
 	self := selfArgv(t)[0]
-	cmd := exec.Command(self)
-	cmd.Env = append(envWith("ZD_HELPER", "usr2"), "ZD_PIDFILE="+pidfile)
-	require.NoError(t, cmd.Start())
-	waitPidfile(t, pidfile)
+	cmd := startUsr2(t, "usr2", pidfile, result)
 
-	old, pid, err := install(self, to, current, pidfile, 5*time.Second)
+	old, r, err := install(self, to, current, pidfile, result, 5*time.Second)
 	require.NoError(t, err)
 	assert.Equal(t, cmd.Process.Pid, old)
-	assert.Equal(t, 1, pid)
+	assert.Equal(t, 4242, r.pid, "the new pid comes from the handover's result")
+	assert.Equal(t, "v9", r.version)
 	require.NoError(t, cmd.Wait(), "SIGUSR2 not delivered?")
 	want, _ := os.ReadFile(self)
 	for _, path := range []string{to, current} {
@@ -290,4 +304,32 @@ func TestSuperviseForwardsHupAndLivesOn(t *testing.T) {
 	got, err := os.ReadFile(marker)
 	require.NoError(t, err)
 	assert.Equal(t, "hup", string(got))
+}
+
+// F2 review I2 (#1561): install waits for the handover's own result, newer than its
+// start, and an abort fails it with the reason and leaves /zd/current alone.
+func TestInstallReportsAnAbortAndIgnoresAnOlderResult(t *testing.T) {
+	dir := t.TempDir()
+	pidfile, to, current := filepath.Join(dir, "router.pid"), filepath.Join(dir, "next"), filepath.Join(dir, "current")
+	result := filepath.Join(dir, "handover.result")
+	stale := fmt.Sprintf("ok at=%d pid=1 version=stale from=x\n", time.Now().Add(-time.Minute).UnixNano())
+	require.NoError(t, os.WriteFile(result, []byte(stale), 0o644))
+	cmd := startUsr2(t, "usr2-abort", pidfile, result)
+
+	_, _, err := install(selfArgv(t)[0], to, current, pidfile, result, 5*time.Second)
+	require.ErrorContains(t, err, "the handover aborted: the next process was not ready: EOF")
+	require.NoError(t, cmd.Wait())
+	_, err = os.Stat(current)
+	assert.True(t, os.IsNotExist(err), "an aborted handover's binary became current")
+}
+
+func TestInstallGivesUpAtItsCap(t *testing.T) {
+	dir := t.TempDir()
+	pidfile := filepath.Join(dir, "router.pid")
+	require.NoError(t, os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)) // ignores SIGUSR2: never answers
+	signal.Ignore(syscall.SIGUSR2)
+	t.Cleanup(func() { signal.Reset(syscall.SIGUSR2) })
+	_, _, err := install(selfArgv(t)[0], filepath.Join(dir, "next"), filepath.Join(dir, "current"), pidfile,
+		filepath.Join(dir, "handover.result"), 300*time.Millisecond)
+	require.ErrorContains(t, err, "no handover result")
 }

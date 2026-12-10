@@ -2,11 +2,11 @@
 
 // mc-router-supervisor is PID 1 in the mc-router container (zero-drop roll, spec A1).
 // A handover makes the old router exit while the new one carries on, so PID 1 must
-// outlive any one router: it reaps every child and orphan, forwards SIGINT and SIGTERM
-// to the live router, and exits once no child is left.
+// outlive any one router: it reaps every child and orphan, forwards SIGINT, SIGTERM and
+// SIGHUP to the routers, and exits once no child is left.
 //
 //	mc-router-supervisor [--pidfile f] [--current f] -- /mc-router <args>
-//	mc-router-supervisor install [--from /mc-router] [--to /zd/next] [--current /zd/current] [--pidfile f]
+//	mc-router-supervisor install [--from /mc-router] [--to /zd/next] [--current /zd/current] [--pidfile f] [--result f]
 //
 // install runs in an ephemeral container (kubectl debug --target) that shares the
 // router's process namespace and its emptyDir.
@@ -272,37 +272,84 @@ func runInstall(args []string) int {
 	to := fs.String("to", "/zd/next", "the router's --handover-next path")
 	current := fs.String("current", "/zd/current", "where the installed binary goes once it serves")
 	pidfile := fs.String("pidfile", "/zd/router.pid", "the router's pidfile")
-	wait := fs.Duration("wait", 90*time.Second, "how long to wait for the new router's pid")
+	result := fs.String("result", "/zd/handover.result", "the router's --handover-result")
+	wait := fs.Duration("wait", 10*time.Minute, "the cap on waiting for the handover's result; only a hung router reaches it")
 	_ = fs.Parse(args)
 	t0 := time.Now()
-	old, pid, err := install(*from, *to, *current, *pidfile, *wait)
+	old, r, err := install(*from, *to, *current, *pidfile, *result, *wait)
 	if err != nil {
 		fmt.Printf("INSTALL_FAIL %v\n", err)
 		return 1
 	}
-	fmt.Printf("INSTALL_OK old=%d new=%d ms=%d\n", old, pid, time.Since(t0).Milliseconds())
+	fmt.Printf("INSTALL_OK old=%d new=%d ms=%d version=%s\n", old, r.pid, time.Since(t0).Milliseconds(), r.version)
 	return 0
 }
 
-func install(from, to, current, pidfile string, wait time.Duration) (old, pid int, err error) {
+// install hands the router over to from, and waits for the result the old router
+// writes when the handover ends (#1561): the old binary's timings decide how long that
+// takes, and install comes from the new image, so it cannot know them.
+func install(from, to, current, pidfile, result string, wait time.Duration) (old int, r handoverResult, err error) {
 	if err := copyExec(from, to); err != nil {
-		return 0, 0, err
+		return 0, r, err
 	}
 	if old, err = readPid(pidfile); err != nil {
-		return 0, 0, err
+		return 0, r, err
 	}
+	start := time.Now()
 	if err := syscall.Kill(old, syscall.SIGUSR2); err != nil {
-		return old, 0, fmt.Errorf("signal pid %d: %w", old, err)
+		return old, r, fmt.Errorf("signal pid %d: %w", old, err)
 	}
-	for t0 := time.Now(); ; time.Sleep(50 * time.Millisecond) {
-		if pid, err = readPid(pidfile); err == nil && pid != old {
+	for ; ; time.Sleep(100 * time.Millisecond) {
+		// a result from an earlier install is older than this one's start
+		if r, err = readResult(result); err == nil && r.at > start.UnixNano() {
+			if !r.ok {
+				return old, r, fmt.Errorf("the handover aborted: %s", r.reason)
+			}
 			// the new binary serves now: a crash restarts it, not the image's
-			return old, pid, copyExec(to, current)
+			return old, r, copyExec(to, current)
 		}
-		if time.Since(t0) > wait {
-			return old, 0, fmt.Errorf("pid %d still in %s after %v (see the router log for HANDOVER_ABORT)", old, pidfile, wait)
+		if time.Since(start) > wait {
+			return old, r, fmt.Errorf("no handover result in %s after %v; pid %d may be hung (see the router log)", result, wait, old)
 		}
 	}
+}
+
+// handoverResult is the line the old router writes to --handover-result:
+// "ok at=<unix ns> pid=<new pid> version=<new binary> from=<old binary>" or
+// "abort at=<unix ns> reason=<text>".
+type handoverResult struct {
+	ok      bool
+	at      int64
+	pid     int
+	version string
+	reason  string
+}
+
+func readResult(path string) (handoverResult, error) {
+	var r handoverResult
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return r, err
+	}
+	status, rest, _ := strings.Cut(strings.TrimSpace(string(b)), " ")
+	if status != "ok" && status != "abort" {
+		return r, fmt.Errorf("unknown handover result %q", b)
+	}
+	r.ok = status == "ok"
+	head, reason, _ := strings.Cut(rest, "reason=")
+	r.reason = reason
+	for _, kv := range strings.Fields(head) {
+		k, v, _ := strings.Cut(kv, "=")
+		switch k {
+		case "at":
+			r.at, _ = strconv.ParseInt(v, 10, 64)
+		case "pid":
+			r.pid, _ = strconv.Atoi(v)
+		case "version":
+			r.version = v
+		}
+	}
+	return r, nil
 }
 
 // copyExec writes src to dst through a temp file and a rename: dst may be a running
