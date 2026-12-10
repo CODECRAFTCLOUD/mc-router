@@ -61,6 +61,9 @@ func TestMetricsForgetDeletesEverySeries(t *testing.T) {
 		f.m.KnownGoodAdded.WithLabelValues(gid).Inc()
 		if nethernet {
 			f.m.JoinAttempts.WithLabelValues(gid, "unknown", "legacy").Inc()
+			assert.Nil(t, f.m.BotChallenge, "the challenge series is mc-router's")
+		} else {
+			f.m.BotChallenge.WithLabelValues(gid, "kicked").Inc()
 		}
 		require.Greater(t, serverIDs(t, f.reg)[gid], 0)
 
