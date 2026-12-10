@@ -30,7 +30,16 @@ func TestMain(m *testing.M) {
 func helper(mode string) {
 	self, _ := os.Executable()
 	spawn := func(next string) {
-		_, _ = os.StartProcess(self, []string{self}, &os.ProcAttr{Env: envWith("ZD_HELPER", next), Files: []*os.File{os.Stdin, os.Stdout, os.Stderr}})
+		env := append(envWith("ZD_HELPER", next), fmt.Sprintf("ZD_PARENT=%d", os.Getpid()))
+		_, _ = os.StartProcess(self, []string{self}, &os.ProcAttr{Env: env, Files: []*os.File{os.Stdin, os.Stdout, os.Stderr}})
+	}
+	// orphaned waits until the parent that spawned this process has exited, so the
+	// supervisor reaps the parent first however loaded the machine is
+	orphaned := func() {
+		parent := os.Getenv("ZD_PARENT")
+		for fmt.Sprint(os.Getppid()) == parent {
+			time.Sleep(5 * time.Millisecond)
+		}
 	}
 	pidfile, marker := os.Getenv("ZD_PIDFILE"), os.Getenv("ZD_MARKER")
 	switch mode {
@@ -38,6 +47,7 @@ func helper(mode string) {
 		spawn("sleep-exit3")
 		os.Exit(0)
 	case "sleep-exit3":
+		orphaned()
 		time.Sleep(500 * time.Millisecond)
 		os.Exit(3)
 	case "orphan-term":
@@ -46,6 +56,7 @@ func helper(mode string) {
 	case "term7": // a router that records its pid and exits 7 on SIGTERM
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGTERM)
+		orphaned()
 		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
 		select {
 		case <-ch:
@@ -113,8 +124,8 @@ func TestSuperviseForwardsTermToPidInPidfile(t *testing.T) {
 	t.Setenv("ZD_PIDFILE", pidfile)
 	done := make(chan int, 1)
 	go func() { done <- supervise(selfArgv(t), pidfile, "") }()
-	waitPidfile(t, pidfile)
-	time.Sleep(100 * time.Millisecond) // let the direct child exit, as the old router does
+	waitPidfile(t, pidfile) // written once the direct child has exited, as the old router does
+	time.Sleep(100 * time.Millisecond)
 	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
 	select {
 	case code := <-done:
