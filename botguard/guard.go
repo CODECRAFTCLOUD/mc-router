@@ -194,12 +194,19 @@ func (g *Guard) UnderAttack(serverID string) bool {
 	return r != nil && r.since > r.cleared
 }
 
-// OnSettings sets fn, called with the settings after each poll that changed them.
-// A poll that ended before OnSettings is not replayed: read Settings after it.
+// OnSettings sets fn and calls it once with the settings as they are now, then
+// after each poll that changes them. Under notifyMu, so a poll that ends during
+// the registration delivers after it, never before with an older value after.
 func (g *Guard) OnSettings(fn func(Settings)) {
+	g.notifyMu.Lock()
+	defer g.notifyMu.Unlock()
 	g.mu.Lock()
 	g.onSettings = fn
+	s := g.settings
 	g.mu.Unlock()
+	if fn != nil {
+		fn(s)
+	}
 }
 
 // notifySettings calls onSettings with the settings as they are now.

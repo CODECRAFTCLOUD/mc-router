@@ -418,15 +418,12 @@ func validateBotConfig(config *Config) error {
 	return nil
 }
 
-// followGuardRates applies the guard's connection rate limits to l now and after
-// each settings poll that changes them.
+// followGuardRates applies the guard's connection rate limits to l now (OnSettings
+// replays them) and after each settings poll that changes them.
 func followGuardRates(g *botguard.Guard, l *connRateLimiter) {
 	g.OnSettings(func(st botguard.Settings) {
 		l.SetRates(st.ConnRateLimit, st.ConnRateLimitPerIP)
 		logrus.WithField("perSecond", st.ConnRateLimit).WithField("perSecondPerIP", st.ConnRateLimitPerIP).
 			Info("Limiting new connections")
 	})
-	// a poll that ended before OnSettings is not replayed
-	st := g.Settings()
-	l.SetRates(st.ConnRateLimit, st.ConnRateLimitPerIP)
 }

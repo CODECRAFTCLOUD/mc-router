@@ -877,16 +877,17 @@ func TestOnSettingsCalledAfterAPollThatChangedThem(t *testing.T) {
 	f := newRateGuard(t, mr)
 	var got []Settings
 	f.g.OnSettings(func(s Settings) { got = append(got, s) })
+	require.Equal(t, []Settings{rateFlags}, got, "registering replays the settings as they are")
 
 	f.g.poll(t.Context()) // no key: nothing changed
-	assert.Empty(t, got)
+	assert.Len(t, got, 1)
 
 	require.NoError(t, mr.Set("settings", `{"connRateLimit":1000,"connRateLimitPerIp":20}`))
 	f.g.poll(t.Context())
 	f.g.poll(t.Context()) // the same key again: no call
 	want := rateFlags
 	want.ConnRateLimit, want.ConnRateLimitPerIP = 1000, 20
-	assert.Equal(t, []Settings{want}, got)
+	assert.Equal(t, []Settings{rateFlags, want}, got)
 }
 
 // The process taking over in a handover starts from the flags and reads the same
@@ -902,7 +903,7 @@ func TestReloadTakesTheStoredRates(t *testing.T) {
 	next.g.OnSettings(func(s Settings) { got = append(got, s) })
 	require.NoError(t, next.g.Reload(t.Context()))
 	assert.Equal(t, old.g.Settings(), next.g.Settings())
-	assert.Equal(t, []Settings{old.g.Settings()}, got)
+	assert.Equal(t, []Settings{rateFlags, old.g.Settings()}, got)
 }
 
 // A rate field the key had and then lost (an API rolled back to one that writes only
