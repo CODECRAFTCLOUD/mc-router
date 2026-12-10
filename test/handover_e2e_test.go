@@ -131,7 +131,8 @@ type router struct {
 	t                                 *testing.T
 	dir, next, pidfile, result, logAt string
 	game, api                         string
-	seen                              sync.Map // every router pid, for cleanup
+	seen                              sync.Map      // every router pid, for cleanup
+	top                               chan struct{} // closed when the process the test started exits
 }
 
 // pickAddr picks the router's game and API addresses; a test replaces it to force a
@@ -196,7 +197,8 @@ func tryStartRouter(t *testing.T, supervisor, bin string, extra ...string) *rout
 	cmd.Stdout, cmd.Stderr = logf, logf
 	require.NoError(t, cmd.Start())
 	r.seen.Store(cmd.Process.Pid, true)
-	go func() { _ = cmd.Wait() }() // later routers are orphans of the one before
+	r.top = make(chan struct{})
+	go func() { _ = cmd.Wait(); close(r.top) }() // later routers are orphans of the one before
 	t.Cleanup(r.killAll)
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -741,6 +743,40 @@ func TestHandoverOldDiesUnderTheSupervisor(t *testing.T) {
 	assert.LessOrEqual(t, strings.Count(r.log(), "SUPERVISOR_RESTART"), 1, "log:\n%s", r.log())
 	assert.Equal(t, pid, r.pid())
 	assert.False(t, gone(pid))
+}
+
+// F2 re-review N1: the next process dies after its done ack, while the old process
+// still waits for its API to shut down. The supervisor (PID 1) must see that death and
+// start a router; it must never run out of children, which in a pod restarts the
+// container.
+func TestHandoverChildDiesAfterDoneUnderTheSupervisor(t *testing.T) {
+	r := startSupervised(t, build(t, "v1"))
+	// a request that never completes its header holds the old process's API shutdown
+	// up to its cap, so the old process outlives the next one's ack by seconds
+	hold, err := net.Dial("tcp", r.api)
+	require.NoError(t, err)
+	defer hold.Close()
+	_, err = fmt.Fprintf(hold, "GET /routes HTTP/1.1\r\nHost: x\r\n")
+	require.NoError(t, err)
+
+	r.install(build(t, "v2"))
+	old := r.signal()
+	var next int
+	require.Eventually(t, func() bool { next = r.pid(); return next != 0 && next != old }, 20*time.Second, 5*time.Millisecond,
+		"the next process did not take the pidfile; log:\n%s", r.log())
+	require.False(t, gone(old), "the old process exited before the next one could die in the window")
+	require.NoError(t, syscall.Kill(next, syscall.SIGKILL))
+
+	r.waitLog(fmt.Sprintf("SUPERVISOR reaped pid=%d code=137", next))
+	r.waitLog("SUPERVISOR_RESTART")
+	require.Eventually(t, func() bool { return r.apiUp() == nil }, 20*time.Second, 50*time.Millisecond,
+		"no router serves the API; log:\n%s", r.log())
+	select {
+	case <-r.top:
+		t.Fatalf("the supervisor exited; log:\n%s", r.log())
+	default:
+	}
+	assert.NotContains(t, r.log(), "no children left")
 }
 
 // F2 review I2 (#1561): the install step reports the handover's own result, at once,

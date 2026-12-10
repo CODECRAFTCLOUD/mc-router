@@ -21,6 +21,7 @@ import (
 	"github.com/itzg/mc-router/handover"
 	"github.com/itzg/mc-router/server"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 )
 
 var handoverSignals = []os.Signal{syscall.SIGUSR2}
@@ -57,14 +58,18 @@ func exchangeHello(conn *handover.Conn) (handover.Hello, int, error) {
 
 // handoverOut is one handover as the old process runs it.
 type handoverOut struct {
-	s      *server.Server
-	c      *server.Connector
-	conn   *handover.Conn
-	proc   *os.Process
-	result string // --handover-result
+	s       *server.Server
+	c       *server.Connector
+	conn    *handover.Conn
+	proc    *os.Process
+	result  string // --handover-result
+	pidfile string // --handover-pidfile
 
-	exited chan struct{} // closed once watch has reaped proc; nothing else waits for it
-	killed atomic.Bool   // this process killed proc: the killer aborts, with the real reason
+	// exited is closed once proc has exited. Only killProc reaps it: after a handover
+	// this process exits, and a next process that died meanwhile must stay a zombie
+	// for the supervisor to reap, with its real code (F2 re-review N1).
+	exited chan struct{}
+	killed atomic.Bool // this process killed proc: the killer aborts, with the real reason
 
 	mu          sync.Mutex // serialises the sends; guards the fields below
 	stopSending bool
@@ -108,7 +113,7 @@ func writeResult(path, status, rest string) {
 // handOver runs the old process's side; it returns the ok result's fields.
 func handOver(ctx context.Context, s *server.Server, cfg *CliConfig) (string, error) {
 	t0 := time.Now()
-	h := &handoverOut{s: s, c: s.Connector(), result: cfg.HandoverResult}
+	h := &handoverOut{s: s, c: s.Connector(), result: cfg.HandoverResult, pidfile: cfg.HandoverPidfile}
 	if err := h.start(cfg.HandoverNext); err != nil {
 		return "", err
 	}
@@ -205,11 +210,15 @@ func (h *handoverOut) start(next string) error {
 	return nil
 }
 
-// watch reaps the next process. Once the listeners are going over, its death aborts at
+// watch sees the next process exit, without reaping it. Once the listeners are going over, its death aborts at
 // once (F2 review I1): in the tail nothing else here touches the socket for up to 65 s,
 // while nobody accepts and the API is down. Before that, the socket shows the death.
 func (h *handoverOut) watch() {
-	st, err := h.proc.Wait()
+	var info unix.Siginfo
+	err := unix.Waitid(unix.P_PID, h.proc.Pid, &info, unix.WEXITED|unix.WNOWAIT, nil)
+	for err == unix.EINTR {
+		err = unix.Waitid(unix.P_PID, h.proc.Pid, &info, unix.WEXITED|unix.WNOWAIT, nil)
+	}
 	close(h.exited)
 	h.mu.Lock()
 	armed := h.armed
@@ -217,10 +226,11 @@ func (h *handoverOut) watch() {
 	if !armed || h.killed.Load() {
 		return
 	}
-	if err == nil {
-		err = fmt.Errorf("the next process exited: %v", st)
+	if err != nil {
+		h.abort(fmt.Errorf("the next process: waitid: %w", err))
+		return
 	}
-	h.abort(err)
+	h.abort(errors.New("the next process exited"))
 }
 
 // killChild stops the next process before this end of the socket closes, so it never
@@ -234,6 +244,7 @@ func (h *handoverOut) killProc() {
 	h.killed.Store(true)
 	_ = h.proc.Kill()
 	<-h.exited
+	_, _ = h.proc.Wait() // reaped here, never by watch
 }
 
 // sendListeners sends dups of the game and API listeners and closes the local copies
@@ -430,6 +441,9 @@ func (h *handoverOut) abort(reason error) {
 		h.mu.Unlock()
 		h.c.OnCopyPhase(nil)
 		h.killChild()
+		// the next process writes the pidfile right after its done ack, and may have
+		// died before this process took that ack in (F2 re-review N1)
+		writePidfile(h.pidfile)
 		if g := h.s.Guard(); g != nil {
 			g.ResumeSaves()
 		}

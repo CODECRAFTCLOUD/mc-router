@@ -5,10 +5,15 @@ package main
 import (
 	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,8 +26,12 @@ import (
 
 // The test binary also runs as the next process of a handover, picked by ZD_TEST_CHILD.
 func TestMain(m *testing.M) {
-	if os.Getenv("ZD_TEST_CHILD") == "hold" {
+	switch os.Getenv("ZD_TEST_CHILD") {
+	case "hold":
 		holdChild()
+	case "sleep": // a next process that does nothing until it is killed
+		time.Sleep(time.Minute)
+		os.Exit(0)
 	}
 	os.Exit(m.Run())
 }
@@ -109,4 +118,75 @@ func TestAbortAroundTheStopStepLeavesTheApiServing(t *testing.T) {
 			assert.Regexp(t, `^abort at=\d+ reason=forced at `+step, string(result))
 		})
 	}
+}
+
+// F2 re-review N1: an abort rewrites the pidfile with this process's pid. The next
+// process writes its own right after its done ack, and may die before this one takes
+// that ack in; the pidfile must not keep naming the dead one.
+func TestAbortRewritesThePidfile(t *testing.T) {
+	s, cfg := testServer(t)
+	t.Setenv("ZD_TEST_CHILD", "hold")
+	testHook = func(at string, h *handoverOut) {
+		if at == "after-stop" {
+			require.NoError(t, os.WriteFile(cfg.HandoverPidfile, []byte("999999"), 0o644)) // as the next process does
+			h.abort(errors.New("forced"))
+		}
+	}
+	t.Cleanup(func() { testHook = nil })
+
+	require.ErrorContains(t, runHandover(t.Context(), s, cfg), "forced")
+	b, err := os.ReadFile(cfg.HandoverPidfile)
+	require.NoError(t, err)
+	assert.Equal(t, strconv.Itoa(os.Getpid()), strings.TrimSpace(string(b)))
+}
+
+// F2 re-review N2: killChild kills the next process before this end of the socket
+// closes; the other order lets the next process take the EOF for this process's death
+// and serve on its own.
+func TestKillChildKillsBeforeTheSocketCloses(t *testing.T) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	conn, err := handover.NewConn(os.NewFile(uintptr(fds[0]), "old"))
+	require.NoError(t, err)
+	peer, err := net.FileConn(os.NewFile(uintptr(fds[1]), "next"))
+	require.NoError(t, err)
+	defer peer.Close()
+	self, err := os.Executable()
+	require.NoError(t, err)
+	proc, err := os.StartProcess(self, []string{self, "-test.run=^$"},
+		&os.ProcAttr{Env: append(os.Environ(), "ZD_TEST_CHILD=sleep"), Files: []*os.File{nil, os.Stdout, os.Stderr}})
+	require.NoError(t, err)
+	defer proc.Kill()
+
+	// killProc waits for exited, which this test closes only after looking at the socket
+	h := &handoverOut{conn: conn, proc: proc, exited: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { h.killChild(); close(done) }()
+	require.Eventually(t, func() bool { return procState(proc.Pid) == "Z" }, 5*time.Second, 5*time.Millisecond,
+		"the next process was not killed")
+	_ = peer.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	_, err = peer.Read(make([]byte, 1))
+	var ne net.Error
+	require.ErrorAs(t, err, &ne, "the socket closed before the next process was dead: %v", err)
+	assert.True(t, ne.Timeout(), "the socket closed before the next process was dead: %v", err)
+
+	close(h.exited)
+	<-done
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = peer.Read(make([]byte, 1))
+	assert.ErrorIs(t, err, io.EOF, "killChild did not close the socket")
+	assert.Empty(t, procState(proc.Pid), "killChild did not reap the next process")
+}
+
+// procState is the state letter in /proc/<pid>/stat; "" when there is no such process.
+func procState(pid int) string {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return ""
+	}
+	f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+1:]))
+	if len(f) == 0 {
+		return ""
+	}
+	return f[0]
 }
