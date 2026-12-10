@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -150,6 +151,16 @@ type Connector struct {
 	backendDialTimeout         time.Duration
 	connRateLimiter            *connRateLimiter
 	bot                        *botJoin // nil: bot-join protection off
+
+	// zero-drop handover (uniz fork), guarded by sessMu
+	sessMu            sync.Mutex
+	sessions          map[*Session]struct{}
+	handshakes        map[net.Conn]struct{} // connections before the clean point
+	listener          net.Listener
+	acceptDone        chan struct{}
+	stopped           bool
+	onCopyPhase       func(*Session)
+	inheritedListener *os.File // set before createListener; not guarded
 }
 
 func (c *Connector) UseConnectionNotifier(notifier ConnectionNotifier) {
@@ -193,7 +204,7 @@ func (c *Connector) createListener(listenAddress string) (net.Listener, error) {
 		return ngrokTun, nil
 	}
 
-	listener, err := net.Listen("tcp", listenAddress)
+	listener, err := c.openListener(listenAddress)
 	if err != nil {
 		logrus.WithError(err).Fatal("Unable to start listening")
 		return nil, err
@@ -266,6 +277,16 @@ func (c *Connector) acceptConnections(ln net.Listener, metricsPeriod time.Durati
 	//noinspection GoUnhandledErrorResult
 	defer ln.Close()
 
+	c.sessMu.Lock()
+	if c.stopped {
+		c.sessMu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	c.listener, c.acceptDone = ln, done
+	c.sessMu.Unlock()
+	defer close(done)
+
 	if metricsPeriod > 0 {
 		go c.rateLimitMetrics(metricsPeriod)
 	}
@@ -283,7 +304,7 @@ func (c *Connector) acceptConnections(ln net.Listener, metricsPeriod time.Durati
 
 		conn, err := ln.Accept()
 		if err != nil {
-			if c.ctx.Err() != nil {
+			if c.ctx.Err() != nil || c.isStopped() {
 				return
 			}
 			logrus.WithError(err).Error("Failed to accept connection")
@@ -293,6 +314,8 @@ func (c *Connector) acceptConnections(ln net.Listener, metricsPeriod time.Durati
 			continue
 		}
 
+		// counted here, not in the goroutine, so WaitHandshakes right after StopAccepting sees it
+		c.trackHandshake(conn)
 		go c.HandleConnection(conn)
 	}
 }
@@ -314,8 +337,15 @@ func (c *Connector) rateLimitMetrics(period time.Duration) {
 
 func (c *Connector) HandleConnection(frontendConn net.Conn) {
 	c.metrics.IncrementConnectionsFrontend()
-	//noinspection GoUnhandledErrorResult
-	defer frontendConn.Close()
+	c.trackHandshake(frontendConn)
+	defer c.leaveHandshake(frontendConn)
+	// a handed-over session's conn stays open: its fd now belongs to the adopting process
+	handedOver := false
+	defer func() {
+		if !handedOver {
+			_ = frontendConn.Close()
+		}
+	}()
 
 	clientAddr := frontendConn.RemoteAddr()
 
@@ -417,7 +447,7 @@ func (c *Connector) HandleConnection(frontendConn net.Conn) {
 				Debug("Got user info")
 		}
 
-		c.findAndConnectBackend(frontendConn, clientAddr, inspectionBuffer, packet.Length, handshake.ServerAddress, playerInfo, handshake.NextState, false, int(handshake.ProtocolVersion))
+		handedOver = c.findAndConnectBackend(frontendConn, clientAddr, inspectionBuffer, packet.Length, handshake.ServerAddress, playerInfo, handshake.NextState, false, int(handshake.ProtocolVersion))
 
 	} else if packet.PacketID == mcproto.PacketIdLegacyServerListPing {
 		handshake, ok := packet.Data.(*mcproto.LegacyServerListPing)
@@ -437,7 +467,7 @@ func (c *Connector) HandleConnection(frontendConn net.Conn) {
 
 		serverAddress := handshake.ServerAddress
 
-		c.findAndConnectBackend(frontendConn, clientAddr, inspectionBuffer, 0, serverAddress, nil, mcproto.StateStatus, true, 0)
+		handedOver = c.findAndConnectBackend(frontendConn, clientAddr, inspectionBuffer, 0, serverAddress, nil, mcproto.StateStatus, true, 0)
 	} else {
 		logrus.
 			WithField("client", clientAddr).
@@ -639,13 +669,17 @@ func (c *Connector) cleanupBackendConnection(
 }
 
 func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
-	clientAddr net.Addr, preReadContent io.Reader, handshakeBytes int, serverAddress string, playerInfo *PlayerInfo, nextState mcproto.State, isLegacy bool, clientProtocol int) {
+	clientAddr net.Addr, preReadContent io.Reader, handshakeBytes int, serverAddress string, playerInfo *PlayerInfo, nextState mcproto.State, isLegacy bool, clientProtocol int) (handedOver bool) {
 
 	backendHostPort, resolvedHost, scalingTarget, waker, _ := c.routes.FindBackendForServerAddress(c.ctx, serverAddress)
 	cleanupMetrics := false
 	cleanupCheckScaleDown := false
 
 	defer func() {
+		if handedOver {
+			c.releaseHandedOver(cleanupMetrics)
+			return
+		}
 		c.cleanupBackendConnection(clientAddr, serverAddress, playerInfo, backendHostPort, scalingTarget, cleanupMetrics, cleanupCheckScaleDown)
 	}()
 
@@ -875,22 +909,15 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 
 	c.metrics.IncrementConnectionsBackend(sanitizeUTF8(resolvedHost))
 
-	c.metrics.SetActiveConnections(atomic.AddInt32(&c.totalActiveConnections, 1))
-
-	c.activeConnections.Increment(backendHostPort)
-	if scalingTarget != nil {
-		c.scaleActiveConnections.Increment(scalingTarget.ScalingKey())
-		// Status connections only reset the timer when explicitly configured.
-		if (nextState == mcproto.StateLogin || (nextState == mcproto.StateStatus && c.statusResetsDownTimer)) && c.downScaler != nil {
-			// The Docker event that fires during wake-up may have started a new
-			// timer after our pre-wake Cancel call.
-			c.downScaler.Cancel(scalingTarget)
-			cleanupCheckScaleDown = true
-		}
+	// shared with AdoptSession, so an adopted session is counted the same way
+	c.countActive(serverAddress, backendHostPort, scalingTarget, playerInfo)
+	// Status connections only reset the timer when explicitly configured.
+	if scalingTarget != nil && (nextState == mcproto.StateLogin || (nextState == mcproto.StateStatus && c.statusResetsDownTimer)) && c.downScaler != nil {
+		// The Docker event that fires during wake-up may have started a new
+		// timer after our pre-wake Cancel call.
+		c.downScaler.Cancel(scalingTarget)
+		cleanupCheckScaleDown = true
 	}
-	c.metrics.SetServerActiveConnections(
-		sanitizeUTF8(serverAddress),
-		c.activeConnections.GetCount(backendHostPort))
 
 	if c.recordLogins && playerInfo != nil {
 		logrus.
@@ -898,12 +925,6 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 			WithField("player", playerInfo).
 			WithField("serverAddress", serverAddress).
 			Info("Player attempted to login to server")
-
-		c.metrics.SetServerActivePlayerCounts(
-			sanitizeUTF8(playerInfo.Name),
-			sanitizeUTF8(playerInfo.Uuid.String()),
-			sanitizeUTF8(serverAddress),
-			1)
 
 		c.metrics.IncrementServerLogins(
 			sanitizeUTF8(playerInfo.Name),
@@ -977,39 +998,74 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 		return
 	}
 
-	if botID == "" || !botSrcOK {
-		c.pumpConnections(frontendConn, backendConn, playerInfo)
-		return
+	// The clean point: from here on the session is its two fds and these facts.
+	facts := SessionFacts{
+		ServerAddress:         serverAddress,
+		ResolvedHost:          resolvedHost,
+		BackendHostPort:       backendHostPort,
+		ScalingKey:            safeScalingKey(scalingTarget),
+		Began:                 time.Now(),
+		CleanupMetrics:        cleanupMetrics,
+		CleanupCheckScaleDown: cleanupCheckScaleDown,
 	}
-	began := c.bot.now()
-	c.pumpConnections(frontendConn, backendConn, playerInfo)
-	c.bot.mint(c.ctx, c.routes, resolvedHost, botID, botSrc, began)
+	if clientAddr != nil {
+		facts.ClientAddr = clientAddr.String()
+	}
+	if playerInfo != nil {
+		facts.PlayerName, facts.PlayerUUID = playerInfo.Name, playerInfo.Uuid.String()
+	}
+	mint := botID != "" && botSrcOK
+	if mint {
+		facts.BotID, facts.BotSrc, facts.Began = botID, botSrc, c.bot.now()
+	}
+	if c.runCopyPhase(newSession(facts, frontendConn, backendConn, clientAddr, playerInfo, scalingTarget)) {
+		return true
+	}
+	if mint {
+		c.bot.mint(c.ctx, c.routes, resolvedHost, botID, botSrc, facts.Began)
+	}
+	return false
 }
 
-func (c *Connector) pumpConnections(frontendConn, backendConn net.Conn, playerInfo *PlayerInfo) {
-	//noinspection GoUnhandledErrorResult
-	defer backendConn.Close()
-
-	clientAddr := frontendConn.RemoteAddr()
-	defer logrus.WithField("client", clientAddr).Debug("Closing backend connection")
-
+// pumpConnections copies both directions of s until the first one ends, then closes
+// the backend. A session paused by PauseAll and handed over keeps both conns open and
+// returns true. late, when set, is told about s once its copy loops run.
+func (c *Connector) pumpConnections(s *Session, late func(*Session)) (handedOver bool) {
 	errorsChan := make(chan error, 2)
 
-	go c.pumpFrames(newRelayDir(backendConn, frontendConn), errorsChan, "backend", "frontend", clientAddr, playerInfo)
-	go c.pumpFrames(newRelayDir(frontendConn, backendConn), errorsChan, "frontend", "backend", clientAddr, playerInfo)
+	go c.pumpFrames(s.b2c, errorsChan, "backend", "frontend", s.clientAddr, s.playerInfo)
+	go c.pumpFrames(s.c2b, errorsChan, "frontend", "backend", s.clientAddr, s.playerInfo)
+	if late != nil {
+		go late(s)
+	}
 
+	var err error
 	select {
-	case err := <-errorsChan:
-		if err != io.EOF {
-			logrus.WithError(err).
-				WithField("client", clientAddr).
-				Error("Error observed on connection relay")
-			c.metrics.IncrementErrors("relay")
-		}
-
+	case err = <-errorsChan:
 	case <-c.ctx.Done():
 		logrus.Debug("Connector observed context cancellation")
 	}
+
+	s.mu.Lock()
+	pausing := s.state == sessionPausing
+	if !pausing {
+		s.state = sessionEnding
+	}
+	s.mu.Unlock()
+	if pausing && <-s.verdict {
+		return true
+	}
+
+	if err != nil && err != io.EOF && !errors.Is(err, errPaused) {
+		logrus.WithError(err).
+			WithField("client", s.clientAddr).
+			Error("Error observed on connection relay")
+		c.metrics.IncrementErrors("relay")
+	}
+	logrus.WithField("client", s.clientAddr).Debug("Closing backend connection")
+	//noinspection GoUnhandledErrorResult
+	s.Back.Close()
+	return false
 }
 
 func (c *Connector) pumpFrames(relay *relayDir, errors chan<- error, from, to string,
