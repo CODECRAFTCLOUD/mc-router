@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,7 +54,17 @@ func helper(mode string) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
+	// reaped waits until the supervisor has reaped the parent, not only seen it exit
+	reaped := func() {
+		parent, _ := strconv.Atoi(os.Getenv("ZD_PARENT"))
+		for i := 0; i < 2000 && !errors.Is(syscall.Kill(parent, 0), syscall.ESRCH); i++ {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 	pidfile, marker := os.Getenv("ZD_PIDFILE"), os.Getenv("ZD_MARKER")
+	if next := os.Getenv("ZD_CURRENT_NEXT"); next != "" {
+		_ = os.Rename(next, strings.TrimSuffix(next, ".next")) // installs /zd/current once, as a handover does
+	}
 	switch mode {
 	case "orphan": // like the old router after a handover: start the next one, then exit at once
 		spawn("sleep-exit3")
@@ -133,7 +144,11 @@ func helper(mode string) {
 		}
 		_ = os.WriteFile(marker, []byte("ran"), 0o644)
 		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
-		spawn("takeover-1")
+		if next := os.Getenv("ZD_NEXT_HELPER"); next != "" {
+			spawn(next)
+		} else {
+			spawn("takeover-1")
+		}
 		os.Exit(1)
 	case "takeover-1": // takes over while current's first run is up, later hands over to takeover-2
 		orphaned()
@@ -155,12 +170,50 @@ func helper(mode string) {
 		}
 	case "takeover-2": // takes the pidfile, then crashes once its parent has exited
 		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
-		parent, _ := strconv.Atoi(os.Getenv("ZD_PARENT"))
-		// reaped, not only exited: the supervisor must see takeover-1 go while this one lives
-		for i := 0; i < 2000 && !errors.Is(syscall.Kill(parent, 0), syscall.ESRCH); i++ {
+		reaped() // the supervisor must see takeover-1 go while this one lives
+		time.Sleep(300 * time.Millisecond)
+		os.Exit(1)
+	case "takeover-crash": // takes over while current's first run is up, crashes once that run is reaped
+		orphaned()
+		for {
+			if _, err := os.Stat(os.Getenv("ZD_COUNTER")); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
+		_ = os.WriteFile(marker+".t1", nil, 0o644)
+		run1, _ := readPid(marker + ".run1")
+		for i := 0; i < 2000 && !errors.Is(syscall.Kill(run1, 0), syscall.ESRCH); i++ {
 			time.Sleep(5 * time.Millisecond)
 		}
-		time.Sleep(300 * time.Millisecond)
+		os.Exit(1)
+	case "late-takeover": // takes the pidfile only after its parent was reaped, then crashes
+		reaped()
+		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
+		os.Exit(1)
+	case "image-n": // the image's router: crashes, then (after a fallback) hands over, then exits clean
+		n := 1
+		if b, err := os.ReadFile(marker + ".image"); err == nil {
+			n += len(b)
+		}
+		_ = os.WriteFile(marker+".image", []byte(strings.Repeat("x", n)), 0o644)
+		switch n {
+		case 1:
+			os.Exit(1)
+		case 2:
+			spawn("takeover-then-crash")
+			for {
+				if pid, err := readPid(pidfile); err == nil && pid != os.Getpid() {
+					os.Exit(0)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		os.Exit(0)
+	case "takeover-then-crash":
+		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
+		reaped()
 		os.Exit(1)
 	case "exit1": // a router that crashes
 		os.Exit(1)
@@ -261,7 +314,9 @@ func TestInstallCopiesSelfAndSignalsPidfile(t *testing.T) {
 func TestRestartPrefersCurrent(t *testing.T) {
 	dir := t.TempDir()
 	marker, current := filepath.Join(dir, "marker"), filepath.Join(dir, "current")
-	require.NoError(t, os.WriteFile(current, fmt.Appendf(nil, "#!/bin/sh\necho current > %s\n", marker), 0o755))
+	// installed by the image's first run: a current present at start would run first
+	require.NoError(t, os.WriteFile(current+".next", fmt.Appendf(nil, "#!/bin/sh\necho current > %s\n", marker), 0o755))
+	t.Setenv("ZD_CURRENT_NEXT", current+".next")
 	t.Setenv("ZD_HELPER", "exit1")
 	assert.Equal(t, 0, supervise(selfArgv(t), "", current))
 	got, err := os.ReadFile(marker)
@@ -318,7 +373,9 @@ func TestSuperviseForwardsTermToTheRouterTakingOver(t *testing.T) {
 func TestCrashingCurrentFallsBackToTheImage(t *testing.T) {
 	dir := t.TempDir()
 	marker, current := filepath.Join(dir, "marker"), filepath.Join(dir, "current")
-	require.NoError(t, os.WriteFile(current, []byte("#!/bin/sh\nexit 1\n"), 0o755))
+	// installed by the image's first run: a current present at start would run first
+	require.NoError(t, os.WriteFile(current+".next", []byte("#!/bin/sh\nexit 1\n"), 0o755))
+	t.Setenv("ZD_CURRENT_NEXT", current+".next")
 	t.Setenv("ZD_HELPER", "fail-once")
 	t.Setenv("ZD_MARKER", marker)
 	var logs bytes.Buffer
@@ -436,32 +493,102 @@ func TestInstallStopsWhenTheOldRouterDiesWithoutAResult(t *testing.T) {
 // Controller ruling on M6: a router that arrived by handover resets the quick-crash
 // count, so crashes of /zd/current before it do not add to crashes after it.
 func TestQuickCrashCountResetsWhenARouterTakesOverByHandover(t *testing.T) {
-	dir := t.TempDir()
-	pidfile, marker, current := filepath.Join(dir, "router.pid"), filepath.Join(dir, "marker"), filepath.Join(dir, "current")
-	counter := filepath.Join(dir, "runs")
 	// run 1 crashes once takeover-1 holds the pidfile, runs 2-3 crash at once, run 4 exits clean
-	script := fmt.Sprintf("#!/bin/sh\nn=$(cat %[1]s 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > %[1]s\n"+
-		"[ \"$n\" = 1 ] && for i in $(seq 200); do [ -e %[2]s.t1 ] && break; sleep 0.05; done\n"+
-		"[ \"$n\" -ge 4 ] && exit 0\nexit 1\n", counter, marker)
-	require.NoError(t, os.WriteFile(current, []byte(script), 0o755))
-	t.Setenv("ZD_HELPER", "old-dies")
-	t.Setenv("ZD_COUNTER", counter)
-	t.Setenv("ZD_PIDFILE", pidfile)
+	logs, runs := superviseWith(t, "old-dies", `[ "$n" = 1 ] && for i in $(seq 200); do [ -e %[2]s.t1 ] && break; sleep 0.05; done
+[ "$n" -ge 4 ] && exit 0
+exit 1
+`)
+	assert.NotContains(t, logs, "SUPERVISOR_FALLBACK", "a crash from before the handover counted")
+	assert.Equal(t, "4", runs, "log:\n%s", logs)
+	assert.Contains(t, logs, "SUPERVISOR adopted pid=")
+}
+
+// F2 re-review N3: a quick exit of current while a router that came by handover holds
+// the pidfile (as on EADDRINUSE) is counted before the adoption resets the count.
+func TestQuickExitBeforeTheAdoptionDoesNotCount(t *testing.T) {
+	t.Setenv("ZD_NEXT_HELPER", "takeover-crash")
+	logs, runs := superviseWith(t, "old-dies", `[ "$n" = 1 ] && echo $$ > %[2]s.run1 && for i in $(seq 200); do [ -e %[2]s.t1 ] && break; sleep 0.05; done
+[ "$n" -ge 4 ] && exit 0
+exit 1
+`)
+	assert.NotContains(t, logs, "SUPERVISOR_FALLBACK", "the exit beside the handover counted")
+	assert.Equal(t, "4", runs, "log:\n%s", logs)
+}
+
+// F2 re-review N3: the old router is reaped before the new one writes the pidfile, and
+// the next reap is the new router's own death. That reap still adopts it.
+func TestAdoptionSurvivesTheOldRouterBeingReapedFirst(t *testing.T) {
+	t.Setenv("ZD_NEXT_HELPER", "late-takeover")
+	logs, _ := superviseWith(t, "old-dies", "sleep 0.5\nexit 0\n")
+	assert.Contains(t, logs, "SUPERVISOR adopted pid=")
+}
+
+// F2 re-review N4: a handover after SUPERVISOR_FALLBACK clears it, so the next restart
+// runs /zd/current again.
+func TestHandoverAfterAFallbackClearsIt(t *testing.T) {
+	logs, runs := superviseWith(t, "image-n", "[ \"$n\" -ge 4 ] && exit 0\nexit 1\n")
+	require.Contains(t, logs, "SUPERVISOR_FALLBACK")
+	require.Contains(t, logs, "SUPERVISOR adopted pid=")
+	restarts := regexp.MustCompile(`SUPERVISOR_RESTART binary=(\S+)`).FindAllStringSubmatch(logs, -1)
+	require.NotEmpty(t, restarts)
+	assert.True(t, strings.HasSuffix(restarts[len(restarts)-1][1], "/current"), "log:\n%s", logs)
+	assert.Equal(t, "4", runs, "log:\n%s", logs)
+}
+
+// Controller ruling 5 (spec A6): the first start in a container runs /zd/current when it
+// is there, since the emptyDir outlives a container restart; the M6 fallback still
+// guards it.
+func TestFirstStartPrefersCurrent(t *testing.T) {
+	dir := t.TempDir()
+	marker, current := filepath.Join(dir, "marker"), filepath.Join(dir, "current")
+	require.NoError(t, os.WriteFile(current, []byte("#!/bin/sh\nexit 1\n"), 0o755))
+	t.Setenv("ZD_HELPER", "fail-once")
 	t.Setenv("ZD_MARKER", marker)
 	var logs syncBuffer
 	log.SetOutput(&logs)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	done := make(chan int, 1)
-	go func() { done <- supervise(selfArgv(t), pidfile, current) }()
+	go func() { done <- supervise(selfArgv(t), "", current) }()
 	select {
 	case code := <-done:
 		assert.Equal(t, 0, code)
 	case <-time.After(20 * time.Second):
 		t.Fatalf("the supervisor never finished; log:\n%s", logs.String())
 	}
-	assert.NotContains(t, logs.String(), "SUPERVISOR_FALLBACK", "a crash from before the handover counted")
-	runs, err := os.ReadFile(counter)
+	first, _, _ := strings.Cut(logs.String(), "\n")
+	assert.Regexp(t, `SUPERVISOR started pid=\d+ `+regexp.QuoteMeta(current)+`( |$)`, first, "the first start did not run current")
+	assert.Contains(t, logs.String(), "SUPERVISOR_FALLBACK")
+	got, err := os.ReadFile(marker)
 	require.NoError(t, err)
-	assert.Equal(t, "4", strings.TrimSpace(string(runs)), "log:\n%s", logs.String())
-	assert.Contains(t, logs.String(), "SUPERVISOR adopted pid=")
+	assert.Equal(t, "image", string(got), "the image's binary did not run after the fallback")
+}
+
+// superviseWith runs supervise with helper mode as the image's binary and script as
+// /zd/current. The script is staged as current.next, which the image's first run
+// installs: a current present at start would run first (ruling 5). In script, $n is
+// the run's number, and %[2]s is the marker path.
+func superviseWith(t *testing.T, mode, script string) (logs, runs string) {
+	dir := t.TempDir()
+	pidfile, marker, current := filepath.Join(dir, "router.pid"), filepath.Join(dir, "marker"), filepath.Join(dir, "current")
+	counter := filepath.Join(dir, "runs")
+	body := fmt.Appendf(nil, "#!/bin/sh\nn=$(cat %[1]s 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > %[1]s\n"+script, counter, marker)
+	require.NoError(t, os.WriteFile(current+".next", body, 0o755))
+	t.Setenv("ZD_HELPER", mode)
+	t.Setenv("ZD_COUNTER", counter)
+	t.Setenv("ZD_PIDFILE", pidfile)
+	t.Setenv("ZD_MARKER", marker)
+	t.Setenv("ZD_CURRENT_NEXT", current+".next")
+	var buf syncBuffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	done := make(chan int, 1)
+	go func() { done <- supervise(selfArgv(t), pidfile, current) }()
+	select {
+	case code := <-done:
+		assert.Equal(t, 0, code)
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the supervisor never finished; log:\n%s", buf.String())
+	}
+	b, _ := os.ReadFile(counter)
+	return buf.String(), strings.TrimSpace(string(b))
 }

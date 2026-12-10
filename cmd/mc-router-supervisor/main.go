@@ -79,7 +79,9 @@ func supervise(argv []string, pidfile, current string) int {
 		log.Printf("SUPERVISOR %v", err)
 		return 127
 	}
-	child, err := start(image, argv)
+	// /zd/current first, as on a restart: the emptyDir outlives a container restart, and
+	// a crash must not revert the node to the image's logic (spec A6, controller ruling)
+	bin, child, err := startRouter(image, current, argv)
 	if err != nil {
 		log.Printf("SUPERVISOR start: %v", err)
 		return 127
@@ -103,8 +105,13 @@ func supervise(argv []string, pidfile, current string) int {
 	}()
 
 	fromCurrent := map[int]time.Time{} // routers started from current, with their start
-	mine := map[int]bool{child: true}  // live routers this supervisor started
-	adopted := 0                       // the last router taken over by a handover
+	if bin != image {
+		fromCurrent[child] = time.Now()
+	}
+	mine := map[int]bool{child: true} // live routers this supervisor started
+	// the last router taken over by a handover; a pidfile left from before this container
+	// names no router of it
+	adopted, _ := readPid(pidfile)
 	quick, useImage := 0, false
 	code := 0
 	for {
@@ -135,13 +142,6 @@ func supervise(argv []string, pidfile, current string) int {
 			// exited, so it gets the signal now (F2 review M5)
 			forward(sig, routers(pidfile)...)
 		}
-		delete(mine, pid)
-		// a live router in the pidfile that this supervisor did not start came by a
-		// handover: crashes of /zd/current from before it no longer count (#1562)
-		if live, err := readPid(pidfile); err == nil && live != adopted && !mine[live] && syscall.Kill(live, 0) == nil {
-			adopted, quick = live, 0
-			log.Printf("SUPERVISOR adopted pid=%d by handover", live)
-		}
 		if at, ok := fromCurrent[pid]; ok {
 			delete(fromCurrent, pid)
 			if code != 0 && time.Since(at) < quickExit {
@@ -155,20 +155,24 @@ func supervise(argv []string, pidfile, current string) int {
 					image, current, quickExit, quick)
 			}
 		}
+		// A router in the pidfile that this supervisor did not start came by a handover:
+		// crashes of /zd/current before it no longer count, and a fallback ends (#1562).
+		// After the count, so an exit beside the handover (EADDRINUSE) does not count;
+		// alive or not, so a reap that comes before the pidfile write is caught up later.
+		if live, err := readPid(pidfile); err == nil && live != adopted && !mine[live] {
+			adopted, quick, useImage = live, 0, false
+			log.Printf("SUPERVISOR adopted pid=%d by handover", live)
+		}
+		delete(mine, pid)
 		if !restart {
 			continue
 		}
 		time.Sleep(restartDelay)
-		bin := image
-		if !useImage && isExecutable(current) {
-			bin = current
+		from := current
+		if useImage {
+			from = ""
 		}
-		next, err := start(bin, argv)
-		if err != nil && bin != image {
-			log.Printf("SUPERVISOR start %s: %v; falling back to %s", bin, err, image)
-			bin = image
-			next, err = start(bin, argv)
-		}
+		bin, next, err := startRouter(image, from, argv)
 		if err != nil {
 			log.Printf("SUPERVISOR restart: %v", err)
 			continue
@@ -182,6 +186,20 @@ func supervise(argv []string, pidfile, current string) int {
 		child = next
 		mu.Unlock()
 	}
+}
+
+// startRouter starts current when it is an executable, else image; a failed start of
+// current falls back to image. It returns the binary that runs.
+func startRouter(image, current string, argv []string) (string, int, error) {
+	if current != "" && isExecutable(current) {
+		pid, err := start(current, argv)
+		if err == nil {
+			return current, pid, nil
+		}
+		log.Printf("SUPERVISOR start %s: %v; falling back to %s", current, err, image)
+	}
+	pid, err := start(image, argv)
+	return image, pid, err
 }
 
 // start runs bin with argv's arguments. ForkExec, not os/exec: Wait4(-1) in supervise
