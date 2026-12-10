@@ -210,3 +210,27 @@ func TestTakenRoundTrip(t *testing.T) {
 	_, err = a.RecvTaken()
 	assert.Error(t, err, "a done is not a receipt")
 }
+
+func openFds(t *testing.T) int {
+	t.Helper()
+	ents, err := os.ReadDir("/proc/self/fd")
+	require.NoError(t, err)
+	return len(ents)
+}
+
+// F2 review M9: a message Next peeked and nobody takes is dropped with its fds.
+func TestDiscardClosesThePeekedFds(t *testing.T) {
+	a, b := connPair(t)
+	fronts, backs := tcpFiles(t, 1)
+	require.NoError(t, a.SendListeners([]*os.File{fronts[0], backs[0]}, []string{"x", "y"}))
+	before := openFds(t)
+	kind, err := b.Next()
+	require.NoError(t, err)
+	require.Equal(t, KindListeners, kind)
+	require.Equal(t, before+2, openFds(t), "the peeked message holds its 2 fds")
+	b.Discard()
+	assert.Equal(t, before, openFds(t), "Discard left the peeked fds open")
+
+	require.NoError(t, a.SendReady())
+	require.NoError(t, b.RecvReady(), "the next message reads normally after a Discard")
+}

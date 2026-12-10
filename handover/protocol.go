@@ -248,6 +248,12 @@ func (c *Conn) Next() (string, error) {
 	return c.next.Kind, nil
 }
 
+// Discard drops the message Next returned and closes the fds it carried.
+func (c *Conn) Discard() {
+	closeFds(c.nextFds)
+	c.next, c.nextFds = nil, nil
+}
+
 func (c *Conn) recv(kind string) (message, []int, error) {
 	if _, err := c.Next(); err != nil {
 		return message{}, nil, err
