@@ -222,3 +222,14 @@ func TestStoreMarkKnownGoodOutlastsTheLookupBudget(t *testing.T) {
 	assert.True(t, added)
 	assert.True(t, mr.Exists("kg:1.2.3.4"))
 }
+
+// Readiness review m10: both routers keep idle connections ready, so the first
+// call after a quiet stretch does not dial inside its 20 ms budget.
+func TestNewStoreClientKeepsIdleConnections(t *testing.T) {
+	c := NewStoreClient("127.0.0.1:1", "pw")
+	t.Cleanup(func() { _ = c.Close() })
+	o := c.Options()
+	assert.Equal(t, 2, o.MinIdleConns)
+	assert.True(t, o.ContextTimeoutEnabled, "NewStore refuses a client without it")
+	assert.Equal(t, "pw", o.Password)
+}

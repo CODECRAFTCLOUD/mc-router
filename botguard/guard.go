@@ -16,6 +16,8 @@ const (
 	pollEvery          = 30 * time.Second
 	restoreAttackUnder = 60 * time.Second
 	sharedAttackTTL    = 30 * time.Second // attack:<router>:<id>, rewritten every save while the local attack lasts
+	storeUpAfter       = 3                // answered seconds in a row before the store_down label reads up again
+	goneTTL            = 24 * time.Hour   // how long a forgotten server's tombstone is kept
 )
 
 // Settings are the runtime settings, JSON in the store key "settings"; the
@@ -76,10 +78,15 @@ type Guard struct {
 
 	mu       sync.Mutex
 	servers  map[string]*server
-	gone     map[string]struct{}      // forgotten ids; Attempt ignores them until Track
+	gone     map[string]time.Time     // forgotten ids, with when; Attempt ignores them until Track or goneTTL
 	routed   map[string]*routedServer // ids with a route (Track until Forget)
 	settings Settings
 	down     bool // the store is down: the last second with calls had failures and no answer
+	// labelDown is the store_down label: down at once with down, up again only
+	// after storeUpAfter answered seconds in a row (upRun), so a partial
+	// outage does not flip it every second (readiness review m7).
+	labelDown bool
+	upRun     int
 }
 
 // New panics when cfg.Node is empty: every replica would then share one state
@@ -92,7 +99,7 @@ func New(cfg Config, st *Store, m *Metrics) *Guard {
 		cfg.Now = time.Now
 	}
 	st.m = m
-	g := &Guard{cfg: cfg, st: st, m: m, servers: map[string]*server{}, gone: map[string]struct{}{},
+	g := &Guard{cfg: cfg, st: st, m: m, servers: map[string]*server{}, gone: map[string]time.Time{},
 		routed: map[string]*routedServer{}, settings: cfg.Defaults}
 	g.setMitigationGauge(cfg.Defaults)
 	return g
@@ -181,7 +188,7 @@ func (g *Guard) Forget(serverID string) {
 	defer g.mu.Unlock()
 	delete(g.servers, serverID)
 	delete(g.routed, serverID)
-	g.gone[serverID] = struct{}{}
+	g.gone[serverID] = g.cfg.Now()
 	g.m.forget(serverID)
 }
 
@@ -224,11 +231,19 @@ func (g *Guard) tick(ctx context.Context) {
 	defer g.mu.Unlock()
 	k, floor := g.settings.K, g.settings.Floor
 	if answered, failed := g.st.takeCalls(); failed > 0 && answered == 0 {
-		g.down = true
+		g.down, g.labelDown, g.upRun = true, true, 0
 	} else if answered > 0 {
 		g.down = false
+		if g.upRun++; g.upRun >= storeUpAfter {
+			g.labelDown = false
+		}
 	}
 	down := g.down
+	for id, at := range g.gone {
+		if now.Sub(at) > goneTTL {
+			delete(g.gone, id)
+		}
+	}
 	for id, sv := range g.servers {
 		if sv.pending {
 			continue // registered after this tick's restore; next tick
@@ -255,7 +270,7 @@ func (g *Guard) tick(ctx context.Context) {
 		if sv.det.attack {
 			g.m.attackSeconds.WithLabelValues(id).Inc()
 		}
-		g.setAttackGaugesLocked(id, sv, down)
+		g.setAttackGaugesLocked(id, sv, g.labelDown)
 	}
 }
 

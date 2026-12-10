@@ -10,7 +10,6 @@ import (
 
 	"github.com/itzg/mc-router/botguard"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 )
 
@@ -67,8 +66,7 @@ func NewServer(ctx context.Context, config *Config) (*Server, error) {
 		if err := validateBotConfig(config); err != nil {
 			return nil, err
 		}
-		botStore, err = botguard.NewStore(redis.NewClient(&redis.Options{
-			Addr: config.BotStoreAddr, Password: config.BotStorePassword, ContextTimeoutEnabled: true}))
+		botStore, err = botguard.NewStore(botguard.NewStoreClient(config.BotStoreAddr, config.BotStorePassword))
 		if err != nil {
 			return nil, err
 		}

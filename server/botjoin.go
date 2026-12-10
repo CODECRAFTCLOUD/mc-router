@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/itzg/mc-router/botguard"
@@ -77,23 +78,47 @@ func trustedProxyHeader(h *proxyproto.Header) bool {
 }
 
 // admit counts one join attempt and, while the server is under attack and the
-// Java mitigation is on, runs the rejoin challenge for an unknown source. It
-// returns false after kicking. Any store error lets the attempt through.
-func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src string, srcOK bool) bool {
+// Java mitigation is on, runs the rejoin challenge for an unknown source; name
+// is the Login Start name ("" for transfer intent), which the wait is kept per.
+// It returns false after kicking. Any store error lets the attempt through.
+// Each challenged attempt is counted in bot_challenge_total by its result.
+func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src, name string, srcOK bool) bool {
 	var known bool
 	var err error
 	if srcOK {
 		known, err = b.store.KnownGood(ctx, src)
 	}
 	b.guard.Attempt(serverID, src, known)
-	if known || err != nil || !b.guard.Settings().JavaMitigation || !b.guard.UnderAttack(serverID) {
+	if known || !b.guard.Settings().JavaMitigation || !b.guard.UnderAttack(serverID) || !challengeable(src, srcOK) {
 		return true
 	}
-	if pass, err := b.store.Rejoin(ctx, serverID, src, b.now()); pass || err != nil {
+	result := "store_error" // a known-good lookup error lets the attempt through
+	if err == nil {
+		switch pass, err := b.store.Rejoin(ctx, serverID, src, name, b.now()); {
+		case err != nil:
+		case pass:
+			result = "passed"
+		default:
+			result = "kicked"
+		}
+	}
+	b.m.BotChallenge.WithLabelValues(serverID, result).Inc()
+	if result != "kicked" {
 		return true
 	}
 	_ = mcproto.WriteLoginDisconnect(conn, botAttackJSON)
 	return false
+}
+
+// challengeable reports whether src keys one client: a Source key, or a public
+// address that reached the router directly. Without a trusted PROXY header a
+// private or loopback address is a proxy's own (the relay's, when its header
+// is missing), shared by every player behind it, so it is never challenged
+// (readiness review S3).
+func challengeable(src string, srcOK bool) bool {
+	ip, _ := netip.ParseAddr(src) // not an IP: the zero Addr, which Source refuses
+	_, public := botguard.Source(ip, true)
+	return srcOK || public
 }
 
 // mint records src as known-good, in the background, when its session began at

@@ -28,6 +28,10 @@ type Metrics struct {
 	JoinAttempts   *prometheus.CounterVec
 	KnownGoodAdded *prometheus.CounterVec // server_id
 
+	// BotChallenge is server_id and result ("kicked"|"passed"|"store_error"):
+	// mc-router only, nil on the NetherNet router (readiness review S1).
+	BotChallenge *prometheus.CounterVec
+
 	// NetherNet router only; nil on mc-router.
 	VerifyKeysLoaded    prometheus.Gauge
 	VerifyUnavailable   prometheus.Counter
@@ -43,7 +47,7 @@ func NewMetrics(reg prometheus.Registerer, prefix string, nethernet bool) *Metri
 	m := &Metrics{
 		nethernet: nethernet,
 		attackActive: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: prefix, Name: "bot_attack_active",
-			Help: "1 while the server is under a bot-join attack on this replica; store_down is the router state store's live state."},
+			Help: "1 while the server is under a bot-join attack on this replica; store_down is the router state store's state, down at once and up after 3 answered seconds in a row."},
 			[]string{"server_id", "store_down"}),
 		attackStartedStoreDown: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: prefix, Name: "bot_attack_started_store_down",
 			Help: "1 when the current attack started while the router state store was down; fixed for the episode."}, sid),
@@ -68,6 +72,12 @@ func NewMetrics(reg prometheus.Registerer, prefix string, nethernet bool) *Metri
 	}
 	cs := []prometheus.Collector{m.attackActive, m.attackStartedStoreDown, m.attackSeconds, m.flaggedSeconds,
 		m.unknownSources, m.botScore, m.mitigationEnabled, m.storeErrors, m.settingsMissing, m.JoinAttempts, m.KnownGoodAdded}
+	if !nethernet {
+		m.BotChallenge = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "bot_challenge_total",
+			Help: "Java join attempts challenged while the server was under attack, by result: kicked, passed (waited, or within the source's pass) or store_error (let through on a store error)."},
+			[]string{"server_id", "result"})
+		cs = append(cs, m.BotChallenge)
+	}
 	if nethernet {
 		m.VerifyKeysLoaded = prometheus.NewGauge(prometheus.GaugeOpts{Namespace: prefix, Name: "verify_keys_loaded",
 			Help: "1 when the router holds Microsoft signing keys to verify Xbox identities."})
@@ -92,4 +102,7 @@ func (m *Metrics) forget(serverID string) {
 	m.botScore.DeletePartialMatch(l)
 	m.JoinAttempts.DeletePartialMatch(l)
 	m.KnownGoodAdded.DeletePartialMatch(l)
+	if m.BotChallenge != nil {
+		m.BotChallenge.DeletePartialMatch(l)
+	}
 }

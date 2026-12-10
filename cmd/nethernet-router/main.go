@@ -130,7 +130,8 @@ func (c *Config) validate() error {
 	if c.BotStoreAddr != "" && c.NodeName == "" {
 		return errors.New("--node-name is required with --bot-store-addr: each replica saves its detector state under its node name")
 	}
-	if !(c.BotK >= 2 && c.BotK <= 20) || !(c.BotFloor >= 1 && c.BotFloor <= 100) { // written so NaN fails too
+	// only with the feature on, as on mc-router: an off feature never stops the router
+	if c.BotStoreAddr != "" && (!(c.BotK >= 2 && c.BotK <= 20) || !(c.BotFloor >= 1 && c.BotFloor <= 100)) { // written so NaN fails too
 		return fmt.Errorf("--bot-k must be 2-20 and --bot-floor 1-100, got %v and %d", c.BotK, c.BotFloor)
 	}
 	if c.WakeHold <= 0 || c.ProbeTimeout <= 0 {
@@ -362,9 +363,7 @@ func newBotJoin(cfg *Config, reg prometheus.Registerer, routes *nethernet.RouteT
 		logrus.Info("nethernet-router: no --bot-store-addr; bot-join protection is off")
 		return nil, nil
 	}
-	st, err := botguard.NewStore(redis.NewClient(&redis.Options{
-		Addr: cfg.BotStoreAddr, Password: cfg.BotStorePassword, ContextTimeoutEnabled: true,
-	}))
+	st, err := botguard.NewStore(botguard.NewStoreClient(cfg.BotStoreAddr, cfg.BotStorePassword))
 	if err != nil {
 		return nil, err
 	}

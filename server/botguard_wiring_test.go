@@ -156,14 +156,23 @@ func newBotLab(t *testing.T, o botLabOpts) *botLab {
 }
 
 // dial opens a connection from src through the PROXY listener and sends a
-// handshake with the given intent (and a Login Start for intent 2).
+// handshake with the given intent (and a Login Start as "steve" for intent 2).
 func (l *botLab) dial(t *testing.T, src string, intent mcproto.State) net.Conn {
+	t.Helper()
+	return l.dialAs(t, src, intent, "steve")
+}
+
+// dialAs is dial with the Login Start name for intent 2; src "" sends no
+// PROXY header.
+func (l *botLab) dialAs(t *testing.T, src string, intent mcproto.State, name string) net.Conn {
 	t.Helper()
 	conn, err := net.Dial("tcp", l.addr)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	_, err = fmt.Fprintf(conn, "PROXY TCP4 %s 10.0.0.1 40000 25565\r\n", src)
-	require.NoError(t, err)
+	if src != "" { // "" sends no PROXY header
+		_, err = fmt.Fprintf(conn, "PROXY TCP4 %s 10.0.0.1 40000 25565\r\n", src)
+		require.NoError(t, err)
+	}
 	require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) {
 		_ = mcproto.WriteVarInt(w, 758)
 		_ = mcproto.WriteString(w, botHost)
@@ -172,7 +181,7 @@ func (l *botLab) dial(t *testing.T, src string, intent mcproto.State) net.Conn {
 	}))
 	switch intent {
 	case intentJoin:
-		require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) { _ = mcproto.WriteString(w, "steve") }))
+		require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) { _ = mcproto.WriteString(w, name) }))
 	case intentPing:
 		require.NoError(t, writeTestPacket(conn, 0x00, nil))
 	}
@@ -240,6 +249,110 @@ func TestBotJoinRetryUnder5sNeverPasses(t *testing.T) {
 	assert.Equal(t, int32(0), l.accepted.Load())
 }
 
+// Readiness review B1, probe 1: a bot retrying every 4 s from a shared
+// address no longer keeps out a player behind it who waits.
+func TestBotJoinFastRetrierDoesNotLockOutAnotherPlayer(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: true})
+	l.guard.ForceAttackForTest(botID)
+	joinAs := func(name string) string {
+		conn := l.dialAs(t, botSrc, intentJoin, name)
+		defer conn.Close()
+		return reply(conn)
+	}
+
+	assertAttackKick(t, joinAs("bot")) // 0 s
+	l.clk.advance(time.Second)
+	assertAttackKick(t, joinAs("alex")) // 1 s
+	l.clk.advance(3 * time.Second)
+	assertAttackKick(t, joinAs("bot")) // 4 s
+	l.clk.advance(4 * time.Second)
+	assertAttackKick(t, joinAs("bot")) // 8 s
+	l.clk.advance(2 * time.Second)
+	assert.Equal(t, backendHi, joinAs("alex"), "alex waited 9 s under its own name")
+}
+
+func (l *botLab) challenges(result string) float64 {
+	return testutil.ToFloat64(l.m.BotChallenge.WithLabelValues(botID, result))
+}
+
+// Readiness review S1: every challenged attempt is counted by its result.
+func TestBotJoinChallengeCounted(t *testing.T) {
+	t.Run("kicked, then passed, then within the pass", func(t *testing.T) {
+		l := newBotLab(t, botLabOpts{mitigation: true})
+		l.guard.ForceAttackForTest(botID)
+		assertAttackKick(t, l.join(t, botSrc, intentJoin))
+		assert.Equal(t, 1.0, l.challenges("kicked"))
+		l.clk.advance(5 * time.Second)
+		assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+		assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+		assert.Equal(t, 2.0, l.challenges("passed"))
+		assert.Equal(t, 0.0, l.challenges("store_error"))
+	})
+
+	for _, cmd := range []string{"EXISTS", "MGET"} { // the known-good lookup, the rejoin read
+		t.Run("store error on "+cmd, func(t *testing.T) {
+			l := newBotLab(t, botLabOpts{mitigation: true})
+			l.guard.ForceAttackForTest(botID)
+			failOn(l.mr, cmd)
+			assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+			assert.Equal(t, 1.0, l.challenges("store_error"))
+			assert.Equal(t, 0.0, l.challenges("passed"))
+		})
+	}
+
+	t.Run("nothing counted when not challenged", func(t *testing.T) {
+		l := newBotLab(t, botLabOpts{mitigation: false})
+		l.guard.ForceAttackForTest(botID)
+		assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin), "mitigation off")
+		l2 := newBotLab(t, botLabOpts{mitigation: true})
+		require.NoError(t, l2.mr.Set("kg:"+botSrc, "other-server"))
+		l2.guard.ForceAttackForTest(botID)
+		assert.Equal(t, backendHi, l2.join(t, botSrc, intentJoin), "known-good")
+		assert.Equal(t, 0, testutil.CollectAndCount(l.m.BotChallenge)+testutil.CollectAndCount(l2.m.BotChallenge))
+	})
+}
+
+// Readiness review S3: a trusted peer that sends no PROXY header (the relay
+// after a config regression) leaves every player on the relay's own private
+// address. That key is not one client, so it is never challenged.
+func TestBotJoinUntrustedSourceIsNotChallenged(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: true})
+	l.guard.ForceAttackForTest(botID)
+	conn := l.dialAs(t, "", intentJoin, "steve")
+	defer conn.Close()
+	assert.Equal(t, backendHi, reply(conn))
+	assert.Equal(t, 1.0, l.attempts("unknown"), "still counted for detection")
+	assert.Empty(t, l.mr.Keys(), "no rejoin state for a shared key")
+	assert.Equal(t, 0, testutil.CollectAndCount(l.m.BotChallenge))
+}
+
+// Readiness review F10: a public peer that is not a trusted proxy is keyed by
+// its own address (any header it sent is ignored by the listener) and is
+// challenged under mitigation.
+func TestBotJoinUntrustedPublicPeerIsChallenged(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: true})
+	l.guard.ForceAttackForTest(botID)
+	conn, client := net.Pipe()
+	t.Cleanup(func() { _ = conn.Close(); _ = client.Close() })
+	go func() { _, _ = io.Copy(io.Discard, client) }()
+
+	src, ok := l.c.botSource(conn, &net.TCPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 40000})
+	assert.Equal(t, "203.0.113.9", src, "keyed by the peer's own address")
+	assert.False(t, ok, "never known-good")
+	assert.False(t, l.c.bot.admit(t.Context(), conn, botID, src, "steve", ok), "kicked")
+	assert.Equal(t, 1.0, l.challenges("kicked"))
+}
+
+func TestChallengeable(t *testing.T) {
+	assert.True(t, challengeable("203.0.113.9", true), "a trusted Source key")
+	assert.True(t, challengeable("203.0.113.9", false), "a public peer that reached the router directly")
+	assert.True(t, challengeable("2001:db8:1:2::9", false), "a public IPv6 peer")
+	assert.False(t, challengeable("10.77.77.5", false), "the relay without its header")
+	assert.False(t, challengeable("127.0.0.1", false), "loopback")
+	assert.False(t, challengeable("fe80::1", false), "link-local")
+	assert.False(t, challengeable("@", false), "not an IP (a non-TCP address)")
+}
+
 func TestBotJoinKnownGoodPassesFirstTry(t *testing.T) {
 	t.Run("trusted PROXY source", func(t *testing.T) {
 		l := newBotLab(t, botLabOpts{mitigation: true})
@@ -251,13 +364,16 @@ func TestBotJoinKnownGoodPassesFirstTry(t *testing.T) {
 		assert.Equal(t, 0.0, l.attempts("unknown"))
 	})
 
+	// The header is ignored, so the attempt keys on the peer's own loopback
+	// address: never known-good, and not challenged either (review S3).
 	t.Run("a PROXY header from an untrusted peer never matches", func(t *testing.T) {
 		l := newBotLab(t, botLabOpts{mitigation: true, untrusted: true})
 		require.NoError(t, l.mr.Set("kg:"+botSrc, "other-server"))
 		l.guard.ForceAttackForTest(botID)
 
-		assertAttackKick(t, l.join(t, botSrc, intentJoin))
+		assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
 		assert.Equal(t, 1.0, l.attempts("unknown"))
+		assert.Equal(t, 0.0, l.attempts("known"))
 	})
 }
 
@@ -385,7 +501,7 @@ func TestBotJoinStoreDownAdmitsAndWakes(t *testing.T) {
 	t.Run("rejoin read error: admitted", func(t *testing.T) {
 		l := newBotLab(t, botLabOpts{mitigation: true})
 		l.guard.ForceAttackForTest(botID)
-		failOn(l.mr, "GET")
+		failOn(l.mr, "MGET") // the rejoin read: the source's key and the name's in one call
 
 		assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
 	})
