@@ -59,6 +59,13 @@ type server struct {
 	shared      bool                // another replica's attack:<router>:<id> is newer than cleared
 }
 
+// routedServer is the shared attack state of a routed server, kept apart from
+// the detector so a server with no join on this replica still follows it.
+type routedServer struct {
+	shared  bool  // used while the server has no ready detector entry
+	cleared int64 // last admin-clear stamp read with the shared key
+}
+
 // Guard runs the join-flood detector for every server routed by one router
 // replica, and keeps its state and settings in step with the store.
 type Guard struct {
@@ -68,7 +75,8 @@ type Guard struct {
 
 	mu       sync.Mutex
 	servers  map[string]*server
-	gone     map[string]struct{} // forgotten ids; Attempt ignores them until Track
+	gone     map[string]struct{}      // forgotten ids; Attempt ignores them until Track
+	routed   map[string]*routedServer // ids with a route (Track until Forget)
 	settings Settings
 	down     bool // the store is down: the last second with calls had failures and no answer
 }
@@ -83,7 +91,8 @@ func New(cfg Config, st *Store, m *Metrics) *Guard {
 		cfg.Now = time.Now
 	}
 	st.m = m
-	g := &Guard{cfg: cfg, st: st, m: m, servers: map[string]*server{}, gone: map[string]struct{}{}, settings: cfg.Defaults}
+	g := &Guard{cfg: cfg, st: st, m: m, servers: map[string]*server{}, gone: map[string]struct{}{},
+		routed: map[string]*routedServer{}, settings: cfg.Defaults}
 	g.setMitigationGauge(cfg.Defaults)
 	return g
 }
@@ -140,6 +149,9 @@ func (g *Guard) Attempt(serverID, source string, known bool) {
 func (g *Guard) Track(serverID string) {
 	g.mu.Lock()
 	delete(g.gone, serverID)
+	if g.routed[serverID] == nil {
+		g.routed[serverID] = &routedServer{}
+	}
 	g.mu.Unlock()
 }
 
@@ -148,8 +160,11 @@ func (g *Guard) Track(serverID string) {
 func (g *Guard) UnderAttack(serverID string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	sv, ok := g.servers[serverID]
-	return ok && (sv.det.attack || sv.shared)
+	if sv, ok := g.servers[serverID]; ok && !sv.pending {
+		return sv.det.attack || sv.shared
+	}
+	r := g.routed[serverID]
+	return r != nil && r.shared
 }
 
 func (g *Guard) Settings() Settings {
@@ -164,6 +179,7 @@ func (g *Guard) Forget(serverID string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	delete(g.servers, serverID)
+	delete(g.routed, serverID)
 	g.gone[serverID] = struct{}{}
 	g.m.forget(serverID)
 }
@@ -323,7 +339,9 @@ func applyClearLocked(sv *server, v any) {
 }
 
 // save writes each server's state and, for a local attack, the shared
-// attack key; then it reads the shared attack keys of every server.
+// attack key; then it reads the shared attack key of every server it has a
+// detector for or a route to, with the clear stamp of those it has no
+// detector for, in one MGET.
 func (g *Guard) save(ctx context.Context) {
 	now := g.cfg.Now().UnixMilli()
 	kv, attacks := map[string][]byte{}, map[string][]byte{}
@@ -353,31 +371,66 @@ func (g *Guard) save(ctx context.Context) {
 	if len(attacks) > 0 {
 		_ = g.st.setAll(ctx, "shared_attack_write", attacks, sharedAttackTTL)
 	}
-	if len(ids) == 0 {
+	g.mu.Lock()
+	var routedOnly []string // routed ids with no ready detector entry
+	for id := range g.routed {
+		if sv, ok := g.servers[id]; !ok || sv.pending {
+			routedOnly = append(routedOnly, id)
+		}
+	}
+	g.mu.Unlock()
+	if len(ids)+len(routedOnly) == 0 {
 		return
 	}
-	keys := make([]string, len(ids))
-	for i, id := range ids {
-		keys[i] = g.attackKey(id)
+	keys := make([]string, 0, len(ids)+2*len(routedOnly))
+	for _, id := range ids {
+		keys = append(keys, g.attackKey(id))
+	}
+	for _, id := range routedOnly {
+		keys = append(keys, g.attackKey(id), "clear:"+id)
 	}
 	vs, err := g.st.mget(ctx, "shared_attack_read", keys)
+	at := func(i int) any { // a store error reads as every key missing: not under attack
+		if err != nil {
+			return nil
+		}
+		return vs[i]
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for i, id := range ids {
-		sv, ok := g.servers[id]
-		if !ok {
-			continue
-		}
-		sv.shared = false // a store error or a missing key: not under attack
-		if err != nil {
-			continue
-		}
-		if raw, ok := vs[i].(string); ok {
-			since, perr := strconv.ParseInt(raw, 10, 64)
+		if sv, ok := g.servers[id]; ok {
 			// its own start is this replica's echo: it must not outlive the local attack
-			sv.shared = perr == nil && since > sv.cleared && since != sv.det.since.UnixMilli()
+			sv.shared = sharedNewer(at(i), sv.cleared, sv.det.since.UnixMilli())
 		}
 	}
+	for i, id := range routedOnly {
+		r := g.routed[id]
+		if r == nil {
+			continue
+		}
+		j := len(ids) + 2*i
+		if stamp, ok := parseMs(at(j + 1)); ok && stamp > r.cleared {
+			r.cleared = stamp
+		}
+		r.shared = sharedNewer(at(j), r.cleared, 0)
+	}
+}
+
+// sharedNewer reports whether v, an attack start read from the store, is newer
+// than the clear stamp and is not the replica's own start.
+func sharedNewer(v any, cleared, own int64) bool {
+	since, ok := parseMs(v)
+	return ok && since > cleared && since != own
+}
+
+func parseMs(v any) (int64, bool) {
+	raw, ok := v.(string)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	return n, err == nil
 }
 
 // SaveForTest runs the 10 s save cycle now, after the restore read of any

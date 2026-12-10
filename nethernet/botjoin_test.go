@@ -344,11 +344,11 @@ func TestBotJoinCountsAgainAfterRouteReturns(t *testing.T) {
 	assert.Equal(t, 1.0, f.attempts("unknown", "host"))
 }
 
-// Shared attack state: a legacy join landing on a replica with no attack of its
-// own must pass the Xbox check when another replica's attack key is live.
+// Shared attack state: a legacy join landing on a pod that has seen no join for
+// the server must pass the Xbox check when another replica's attack key is live.
 func TestBotJoinLegacySharedAttackNeedsXboxCheck(t *testing.T) {
 	f := newBotFixture(t, true)
-	f.bot.Guard.Attempt(sigServer, "203.0.113.9", true) // host traffic for the server reached this pod
+	f.awake() // the route reaches the tracker: this pod routes the server but saw no join
 	f.mr.Set("attack:nethernet:"+sigServer, strconv.FormatInt(time.Now().UnixMilli(), 10))
 	f.bot.Guard.SaveForTest(t.Context())
 	addr := f.serve(t, sigLegacy)

@@ -529,3 +529,46 @@ func TestGuardClearResetsSharedAttackAtOnce(t *testing.T) {
 	b.g.poll(t.Context())
 	assert.False(t, b.g.UnderAttack(gid), "the clear applies before the next save cycle")
 }
+
+// attackingReplica is replica A with gid under a local attack, saved once.
+func attackingReplica(t *testing.T) (*guardFixture, *miniredis.Miniredis) {
+	a, mr := newGuard(t)
+	a.warm(t, gid)
+	a.g.ForceAttackForTest(gid)
+	a.g.save(t.Context())
+	require.True(t, mr.Exists(sharedKey))
+	return a, mr
+}
+
+func TestGuardSharedAttackReachesARoutedServerWithNoJoin(t *testing.T) {
+	a, mr := attackingReplica(t)
+	b := newGuardOn(t, mr, "node-b", a.clk.now(), false)
+	b.g.Track(gid)
+	b.g.SaveForTest(t.Context())
+	assert.True(t, b.g.UnderAttack(gid), "a routed server with no join on B follows A")
+	_, detected := b.g.servers[gid]
+	assert.False(t, detected, "reading the shared key starts no detector")
+	assert.Zero(t, serverIDs(t, b.reg)[gid], "and no series")
+}
+
+func TestGuardSharedAttackOnARoutedServerHonoursTheClear(t *testing.T) {
+	a, mr := attackingReplica(t)
+	setClear(t, mr, gid, a.clk.now().Add(time.Second))
+	b := newGuardOn(t, mr, "node-b", a.clk.now(), false)
+	b.g.Track(gid)
+	b.g.SaveForTest(t.Context())
+	assert.False(t, b.g.UnderAttack(gid), "an attack started before the clear")
+}
+
+func TestGuardForgetStopsTheSharedRead(t *testing.T) {
+	a, mr := attackingReplica(t)
+	b := newGuardOn(t, mr, "node-b", a.clk.now(), false)
+	b.g.Track(gid)
+	b.g.SaveForTest(t.Context())
+	require.True(t, b.g.UnderAttack(gid))
+	b.g.Forget(gid)
+	assert.False(t, b.g.UnderAttack(gid))
+	n := mr.CommandCount()
+	b.g.SaveForTest(t.Context())
+	assert.Equal(t, n, mr.CommandCount(), "nothing is left to read")
+}

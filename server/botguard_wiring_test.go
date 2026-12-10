@@ -612,11 +612,10 @@ func TestValidateBotConfigRefusesNaN(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// Shared attack state: this replica sees no attack of its own, but another
-// replica's attack:mc-router:<id> key puts the server under attack here too.
+// Shared attack state: this replica has seen no join for the server, but another
+// replica's attack:mc-router:<id> key puts it under attack here too.
 func TestBotJoinSharedAttackChallengesOnAQuietReplica(t *testing.T) {
 	l := newBotLab(t, botLabOpts{mitigation: true})
-	l.guard.Attempt(botID, "203.0.113.9", true) // the server is routed and seen here
 	require.NoError(t, l.mr.Set("attack:mc-router:"+botID, fmt.Sprint(l.clk.now().UnixMilli())))
 	l.guard.SaveForTest(t.Context())
 
