@@ -10,8 +10,8 @@ import (
 )
 
 // dupFile duplicates sc's fd (close-on-exec) inside SyscallConn().Control. It does not
-// use File() or Fd(), which can switch the shared socket to blocking mode while this
-// process still reads and accepts on it.
+// use conn.File(): that file is kindSock, and its Fd() switches the shared socket to
+// blocking mode while this process still reads and accepts on it.
 func dupFile(sc syscall.Conn, name string) (*os.File, error) {
 	rc, err := sc.SyscallConn()
 	if err != nil {

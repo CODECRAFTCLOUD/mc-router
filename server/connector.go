@@ -157,9 +157,11 @@ type Connector struct {
 	sessions          map[*Session]struct{}
 	handshakes        map[net.Conn]struct{} // connections before the clean point
 	listener          net.Listener
+	keptListener      *os.File // StopAccepting's dup, for ResumeAccepting
 	acceptDone        chan struct{}
 	stopped           bool
 	onCopyPhase       func(*Session)
+	lateHooks         int      // OnCopyPhase calls still running
 	inheritedListener *os.File // set before createListener; not guarded
 }
 
@@ -211,16 +213,21 @@ func (c *Connector) createListener(listenAddress string) (net.Listener, error) {
 	}
 	logrus.WithField("listenAddress", listenAddress).Info("Listening for Minecraft client connections")
 
+	return c.wrapListener(listener), nil
+}
+
+// wrapListener applies the PROXY protocol listener when it is configured.
+func (c *Connector) wrapListener(listener net.Listener) net.Listener {
 	if c.receiveProxyProto {
 		proxyListener := &proxyproto.Listener{
 			Listener:   listener,
 			ConnPolicy: c.createProxyProtoPolicy(),
 		}
 		logrus.Info("Using PROXY protocol listener")
-		return proxyListener, nil
+		return proxyListener
 	}
 
-	return listener, nil
+	return listener
 }
 
 func (c *Connector) createProxyProtoPolicy() proxyproto.ConnPolicyFunc {
@@ -633,22 +640,7 @@ func (c *Connector) cleanupBackendConnection(
 	}
 
 	if cleanupMetrics {
-		c.metrics.SetActiveConnections(atomic.AddInt32(&c.totalActiveConnections, -1))
-
-		c.activeConnections.Decrement(backendHostPort)
-		c.metrics.SetServerActiveConnections(sanitizeUTF8(serverAddress), c.activeConnections.GetCount(backendHostPort))
-
-		if scalingTarget != nil {
-			c.scaleActiveConnections.Decrement(scalingTarget.ScalingKey())
-		}
-
-		if c.recordLogins && playerInfo != nil {
-			c.metrics.SetServerActivePlayerCounts(
-				sanitizeUTF8(playerInfo.Name),
-				sanitizeUTF8(playerInfo.Uuid.String()),
-				sanitizeUTF8(serverAddress),
-				0)
-		}
+		c.uncountActive(serverAddress, backendHostPort, scalingTarget, playerInfo)
 	}
 	logrus.
 		WithField("client", clientAddr).
@@ -677,8 +669,7 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 
 	defer func() {
 		if handedOver {
-			c.releaseHandedOver(cleanupMetrics)
-			return
+			return // runCopyPhase released its counts; the rest is the adopter's
 		}
 		c.cleanupBackendConnection(clientAddr, serverAddress, playerInfo, backendHostPort, scalingTarget, cleanupMetrics, cleanupCheckScaleDown)
 	}()
@@ -1052,8 +1043,12 @@ func (c *Connector) pumpConnections(s *Session, late func(*Session)) (handedOver
 		s.state = sessionEnding
 	}
 	s.mu.Unlock()
-	if pausing && <-s.verdict {
-		return true
+	if pausing {
+		if <-s.verdict {
+			return true
+		}
+		// not handed over: report what stopped the session, not the pause
+		err = s.relayErr()
 	}
 
 	if err != nil && err != io.EOF && !errors.Is(err, errPaused) {

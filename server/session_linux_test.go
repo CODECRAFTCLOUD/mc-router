@@ -7,12 +7,14 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,43 +23,74 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// pauseUnderLoad has conn write 32 MiB without reading, more than every socket buffer
+// holds, so both copy loops are blocked in a write when PauseAll lands. It adopts
+// every paused session into to and returns the pending byte total.
+func pauseUnderLoad(t *testing.T, from, to *Connector, conn net.Conn, data []byte, want int) int {
+	t.Helper()
+	go func() { _, _ = conn.Write(data) }()
+	time.Sleep(300 * time.Millisecond)
+
+	paused := from.PauseAll()
+	require.Len(t, paused, want)
+	pending := 0
+	for _, p := range paused {
+		pending += len(p.PendC2B) + len(p.PendB2C)
+		require.NoError(t, to.AdoptSession(p))
+		p.Close()
+	}
+	return pending
+}
+
+func readAll(t *testing.T, conn net.Conn, data []byte) {
+	t.Helper()
+	got := make([]byte, len(data))
+	_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	_, err := io.ReadFull(conn, got)
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(data, got), "echo through the handover differs")
+}
+
 func TestPauseAllThenAdoptInSameProcess(t *testing.T) {
 	l := newSessLab(t, discardMetricsBuilder{}.BuildConnectorMetrics())
 	a := l.join(t, "alice")
 	b := l.join(t, "bob")
-	c2 := NewConnector(t.Context(), l.c.routes, nil, discardMetricsBuilder{}.BuildConnectorMetrics(), false, false, nil, false)
+	c2 := l.newConnector(t, discardMetricsBuilder{}.BuildConnectorMetrics())
 
-	// a writes more than every socket buffer holds and does not read yet, so both of
-	// its copy loops are blocked in a write when the pause lands
 	data := seededBytes(32 << 20)
-	go func() { _, _ = a.Write(data) }()
-	time.Sleep(300 * time.Millisecond)
-
-	paused := l.c.PauseAll()
-	require.Len(t, paused, 2)
-	pending := 0
-	for _, p := range paused {
-		pending += len(p.PendC2B) + len(p.PendB2C)
-		require.NoError(t, c2.AdoptSession(p))
-		p.Close()
-	}
+	pending := pauseUnderLoad(t, l.c, c2, a, data, 2)
 	require.NotZero(t, pending, "the pause cut no write; the test does not cover pending bytes")
 
-	got := make([]byte, len(data))
-	_ = a.SetReadDeadline(time.Now().Add(20 * time.Second))
-	_, err := io.ReadFull(a, got)
-	require.NoError(t, err)
-	assert.True(t, bytes.Equal(data, got), "echo through the handover differs")
+	readAll(t, a, data)
 	echoes(t, b, []byte("bob after the handover"))
-	assert.Eventually(t, func() bool { return len(l.c.Sessions()) == 0 }, 2*time.Second, 10*time.Millisecond)
-	assert.Len(t, c2.Sessions(), 2)
+	assert.Eventually(t, func() bool { return len(l.c.sessionList()) == 0 }, 2*time.Second, 10*time.Millisecond)
+	assert.Len(t, c2.sessionList(), 2)
 }
 
-// gaugeSpy records every active-connection gauge value that went below zero.
+func TestPauseBehindProxyFront(t *testing.T) {
+	l := newSessLabWith(t, discardMetricsBuilder{}.BuildConnectorMetrics(), true)
+	a := l.join(t, "alice")
+	sessions := l.c.sessionList()
+	require.Len(t, sessions, 1)
+	require.IsType(t, &proxyproto.Conn{}, sessions[0].Front, "prod sessions have a PROXY front")
+	c2 := l.newConnector(t, discardMetricsBuilder{}.BuildConnectorMetrics())
+
+	data := seededBytes(32 << 20)
+	require.NotZero(t, pauseUnderLoad(t, l.c, c2, a, data, 1))
+
+	readAll(t, a, data)
+	adopted := c2.sessionList()
+	require.Len(t, adopted, 1)
+	assert.Equal(t, "1.2.3.4:40000", adopted[0].Facts.ClientAddr)
+}
+
+// gaugeSpy records every active-connection gauge value that went below zero, and
+// the last value per server.
 type gaugeSpy struct {
 	ConnectorMetrics
 	mu       sync.Mutex
 	negative []string
+	last     map[string]int
 }
 
 func (g *gaugeSpy) SetActiveConnections(count int32) {
@@ -70,12 +103,22 @@ func (g *gaugeSpy) SetActiveConnections(count int32) {
 }
 
 func (g *gaugeSpy) SetServerActiveConnections(serverAddress string, value int) {
+	g.mu.Lock()
 	if value < 0 {
-		g.mu.Lock()
 		g.negative = append(g.negative, fmt.Sprintf("%s=%d", serverAddress, value))
-		g.mu.Unlock()
 	}
+	if g.last == nil {
+		g.last = map[string]int{}
+	}
+	g.last[serverAddress] = value
+	g.mu.Unlock()
 	g.ConnectorMetrics.SetServerActiveConnections(serverAddress, value)
+}
+
+func (g *gaugeSpy) lastValue(serverAddress string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.last[serverAddress]
 }
 
 func TestGaugesAfterAdoptAndClose(t *testing.T) {
@@ -85,7 +128,7 @@ func TestGaugesAfterAdoptAndClose(t *testing.T) {
 		clients = append(clients, l.join(t, name))
 	}
 	spy := &gaugeSpy{ConnectorMetrics: discardMetricsBuilder{}.BuildConnectorMetrics()}
-	c2 := NewConnector(t.Context(), l.c.routes, nil, spy, false, false, nil, false)
+	c2 := l.newConnector(t, spy)
 
 	for _, p := range l.c.PauseAll() {
 		require.NoError(t, c2.AdoptSession(p))
@@ -106,46 +149,142 @@ func TestGaugesAfterAdoptAndClose(t *testing.T) {
 	assert.Empty(t, spy.negative, "an active-connection gauge went below zero")
 }
 
-func TestInheritedListenerKeepsProxyProtocol(t *testing.T) {
-	backend := startEchoBackend(t)
-	routes := NewRoutes(t.Context())
-	routes.CreateMapping(sessHost, backend, nil, nil, nil, "", "")
-	trusted := parseTrustedProxyNets([]string{"127.0.0.0/8"})
-	newConnector := func() *Connector {
-		c := NewConnector(t.Context(), routes, nil, discardMetricsBuilder{}.BuildConnectorMetrics(), false, false, nil, false)
-		c.UseReceiveProxyProto(trusted)
-		return c
+func TestAdoptBackIntoSameConnector(t *testing.T) {
+	spy := &gaugeSpy{ConnectorMetrics: discardMetricsBuilder{}.BuildConnectorMetrics()}
+	l := newSessLab(t, spy)
+	a := l.join(t, "p1")
+	l.join(t, "p2")
+
+	// a failed send: the old process takes its own sessions back
+	for _, p := range l.c.PauseAll() {
+		require.NoError(t, l.c.AdoptSession(p))
+		p.Close()
 	}
+	require.Eventually(t, func() bool { return len(l.c.sessionList()) == 2 && atomic.LoadInt32(&l.c.totalActiveConnections) == 2 }, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, 2, l.c.activeConnections.GetCount(l.backend))
+	assert.Equal(t, 2, spy.lastValue(sessHost))
+	echoes(t, a, []byte("p1 after taking it back"))
+}
 
-	c1 := newConnector()
-	ln1, err := c1.createListener("127.0.0.1:0")
+// TestFinalSweepCatchesLateSession is the reviewer's probe (d): the hook is set too
+// late to fire, so the final PauseAll after WaitHandshakes must catch the session.
+func TestFinalSweepCatchesLateSession(t *testing.T) {
+	l := newSessLab(t, discardMetricsBuilder{}.BuildConnectorMetrics())
+	conn := l.dial(t)
+	hs := joinBytes("gina")
+	_, err := conn.Write(hs[:5])
 	require.NoError(t, err)
-	go c1.acceptConnections(ln1, 0)
-	var f *os.File
-	require.Eventually(t, func() bool { f, err = c1.ListenerFile(); return err == nil }, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return l.c.WaitHandshakes(0) == 1 }, 2*time.Second, 10*time.Millisecond)
 
-	c2 := newConnector()
+	l.c.StopAccepting()
+	assert.Empty(t, l.c.PauseAll(), "main batch")
+	_, err = conn.Write(hs[5:])
+	require.NoError(t, err)
+	readExactly(t, conn, hs)
+	fired := make(chan struct{}, 1)
+	l.c.OnCopyPhase(func(*Session) { fired <- struct{}{} })
+
+	require.Equal(t, 0, l.c.WaitHandshakes(5*time.Second))
+	swept := l.c.PauseAll()
+	require.Len(t, swept, 1, "the final sweep must take the session the hook missed")
+	assert.Equal(t, "gina", swept[0].Facts.PlayerName)
+	assert.Empty(t, l.c.PauseAll(), "a repeated sweep skips paused sessions")
+	assert.Empty(t, fired)
+	for _, p := range swept {
+		p.Close()
+	}
+}
+
+// TestInheritedListenerKeepsProxyProtocol takes the listener dup while the first
+// Connector still accepts, then stops it: the socket lives on through the dup.
+func TestInheritedListenerKeepsProxyProtocol(t *testing.T) {
+	l := newSessLabWith(t, discardMetricsBuilder{}.BuildConnectorMetrics(), true)
+	var f *os.File
+	var err error
+	require.Eventually(t, func() bool { f, err = l.c.ListenerFile(); return err == nil }, 2*time.Second, 10*time.Millisecond)
+	l.c.StopAccepting()
+
+	c2 := l.newConnector(t, discardMetricsBuilder{}.BuildConnectorMetrics())
 	c2.UseInheritedListener(f)
 	ln2, err := c2.createListener("127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln2.Close() })
 	require.IsType(t, &proxyproto.Listener{}, ln2)
-	assert.Equal(t, ln1.Addr().String(), ln2.Addr().String())
-
-	c1.StopAccepting()
+	assert.Equal(t, l.addr, ln2.Addr().String())
 	go c2.acceptConnections(ln2, 0)
 
-	conn, err := net.Dial("tcp", ln2.Addr().String())
-	require.NoError(t, err)
-	defer conn.Close()
-	_, err = fmt.Fprintf(conn, "PROXY TCP4 1.2.3.4 10.0.0.1 40000 25565\r\n")
-	require.NoError(t, err)
-	hs := joinBytes("erin")
-	_, err = conn.Write(hs)
-	require.NoError(t, err)
-	readExactly(t, conn, hs)
-
-	sessions := c2.Sessions()
+	l.join(t, "erin")
+	sessions := c2.sessionList()
 	require.Len(t, sessions, 1)
 	assert.Equal(t, "1.2.3.4:40000", sessions[0].Facts.ClientAddr)
+	assert.Empty(t, l.c.sessionList())
+}
+
+func TestStopThenResumeAccepting(t *testing.T) {
+	l := newSessLabWith(t, discardMetricsBuilder{}.BuildConnectorMetrics(), true)
+	a := l.join(t, "alice")
+
+	l.c.StopAccepting()
+	// the kernel still queues it (the socket lives on in the kept dup); no one accepts
+	if conn, err := net.DialTimeout("tcp", l.addr, 500*time.Millisecond); err == nil {
+		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		n, _ := conn.Read(make([]byte, 64))
+		assert.Zero(t, n, "nothing serves while stopped")
+		_ = conn.Close()
+	}
+
+	require.NoError(t, l.c.ResumeAccepting())
+	l.join(t, "bob")
+	echoes(t, a, []byte("alice untouched"))
+	sessions := l.c.sessionList()
+	require.Len(t, sessions, 2)
+	for _, s := range sessions {
+		assert.Equal(t, "1.2.3.4:40000", s.Facts.ClientAddr, "the resumed listener keeps the PROXY wrapper")
+	}
+}
+
+// failingConn fails every Read, like a socket reset by the peer.
+type failingConn struct {
+	net.Conn
+	err error
+}
+
+func (f failingConn) Read([]byte) (int, error) { return 0, f.err }
+
+// SyscallConn keeps the socket reachable, so the fd dup succeeds as in prod.
+func (f failingConn) SyscallConn() (syscall.RawConn, error) {
+	return f.Conn.(syscall.Conn).SyscallConn()
+}
+
+type relayErrSpy struct {
+	ConnectorMetrics
+	relay atomic.Int32
+}
+
+func (e *relayErrSpy) IncrementErrors(errorType string) {
+	if errorType == "relay" {
+		e.relay.Add(1)
+	}
+	e.ConnectorMetrics.IncrementErrors(errorType)
+}
+
+// Linux only: elsewhere the fd dup fails first, so the test would pass for that reason.
+func TestPauseSkipsDirectionEndedWithError(t *testing.T) {
+	spy := &relayErrSpy{ConnectorMetrics: discardMetricsBuilder{}.BuildConnectorMetrics()}
+	c := NewConnector(t.Context(), NewRoutes(t.Context()), nil, spy, false, false, nil, false)
+	client, front := tcpPair(t)
+	back, _ := tcpPair(t)
+	reset := errors.New("connection reset by peer")
+	s := newSession(SessionFacts{}, failingConn{front, reset}, back, client.LocalAddr(), nil, nil)
+
+	// PauseAll claimed the session in the window before the pump saw the error
+	s.state = sessionPausing
+	handedOver := make(chan bool, 1)
+	go func() { handedOver <- c.pumpConnections(s, nil) }()
+	<-s.c2b.done
+
+	_, ok := pauseSession(s)
+	assert.False(t, ok, "a session with a direction that failed must not be handed over")
+	assert.False(t, <-handedOver)
+	assert.Equal(t, int32(1), spy.relay.Load(), "the relay error is recorded in this process")
 }

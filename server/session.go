@@ -69,9 +69,10 @@ func newSession(facts SessionFacts, front, back net.Conn, clientAddr net.Addr, p
 // PausedSession is a stopped session ready to move to another process.
 type PausedSession struct {
 	Facts SessionFacts
-	// Front and Back own duplicates of the session's fds, taken through
-	// SyscallConn().Control. Read their raw fds the same way, never with Fd(): Fd
-	// switches the shared socket to blocking mode under the conns still using it.
+	// Front and Back own duplicates of the session's fds (F_DUPFD_CLOEXEC inside
+	// SyscallConn().Control). They come from os.NewFile on a descriptor that is already
+	// non-blocking, so in Go 1.27.2 Fd() returns it as is (os/file_unix.go: newFile sets
+	// nonblock only for kindSock); net.FileConn calls Fd() itself.
 	Front, Back *os.File
 	// PendC2B was read from the client and not yet written to the backend; PendB2C the reverse.
 	PendC2B, PendB2C []byte
@@ -116,17 +117,27 @@ func (c *Connector) leaveHandshake(conn net.Conn) {
 	delete(c.handshakes, conn)
 }
 
-// addSession registers s and returns the OnCopyPhase hook when it arrived after StopAccepting.
+// addSession registers s and returns the OnCopyPhase hook when it arrived after
+// StopAccepting. WaitHandshakes keeps counting s until that hook has returned.
 func (c *Connector) addSession(s *Session) (late func(*Session)) {
 	c.sessMu.Lock()
 	defer c.sessMu.Unlock()
 	c.initRegistry()
 	c.sessions[s] = struct{}{}
 	delete(c.handshakes, s.Front)
-	if c.stopped {
-		return c.onCopyPhase
+	fn := c.onCopyPhase
+	if !c.stopped || fn == nil {
+		return nil
 	}
-	return nil
+	c.lateHooks++
+	return func(s *Session) {
+		defer func() {
+			c.sessMu.Lock()
+			c.lateHooks--
+			c.sessMu.Unlock()
+		}()
+		fn(s)
+	}
 }
 
 func (c *Connector) removeSession(s *Session) {
@@ -135,15 +146,24 @@ func (c *Connector) removeSession(s *Session) {
 	delete(c.sessions, s)
 }
 
-// runCopyPhase copies s until it ends or is handed over.
+// runCopyPhase copies s until it ends or is handed over. A handed-over session
+// leaves this process's counts and gauges at once: the adopter counts it, whether
+// that is another process or this Connector taking it back.
 func (c *Connector) runCopyPhase(s *Session) (handedOver bool) {
 	late := c.addSession(s)
 	defer c.removeSession(s)
-	return c.pumpConnections(s, late)
+	if !c.pumpConnections(s, late) {
+		return false
+	}
+	if s.Facts.CleanupMetrics {
+		c.uncountActive(s.Facts.ServerAddress, s.Facts.BackendHostPort, s.scalingTarget, s.playerInfo)
+	}
+	c.connectionsCond.Signal()
+	return true
 }
 
-// Sessions returns the sessions in the copy phase.
-func (c *Connector) Sessions() []*Session {
+// sessionList returns the sessions in the copy phase.
+func (c *Connector) sessionList() []*Session {
 	c.sessMu.Lock()
 	defer c.sessMu.Unlock()
 	out := make([]*Session, 0, len(c.sessions))
@@ -154,24 +174,65 @@ func (c *Connector) Sessions() []*Session {
 }
 
 // OnCopyPhase sets fn to be called, on its own goroutine, for each session that
-// reaches the copy phase after StopAccepting (the late batch).
+// reaches the copy phase after StopAccepting (the late batch). Set it before
+// StopAccepting: the hook is read when a session registers, so one that registers
+// while none is set is never reported. A final PauseAll after WaitHandshakes
+// returns still takes such a session (it skips sessions already paused).
 func (c *Connector) OnCopyPhase(fn func(*Session)) {
 	c.sessMu.Lock()
 	defer c.sessMu.Unlock()
 	c.onCopyPhase = fn
 }
 
-// StopAccepting closes the game listener and waits for the accept loop to return.
-// Unlike cancelling c.ctx, it leaves every handshake and session running.
+// StopAccepting closes this process's game listener and waits for the accept loop
+// to return. Unlike cancelling c.ctx, it leaves every handshake and session running.
+// It keeps one dup of the socket, so the socket stays open (a dup taken earlier with
+// ListenerFile keeps serving in the next process) and ResumeAccepting can reopen it.
 func (c *Connector) StopAccepting() {
 	c.sessMu.Lock()
 	c.stopped = true
 	ln, done := c.listener, c.acceptDone
+	c.listener = nil
 	c.sessMu.Unlock()
-	if ln != nil {
-		_ = ln.Close()
-		<-done
+	if ln == nil {
+		return
 	}
+	kept, err := rawListenerFile(ln)
+	if err != nil {
+		logrus.WithError(err).Warn("Unable to keep a copy of the game listener; ResumeAccepting will fail")
+	}
+	_ = ln.Close()
+	<-done
+	c.sessMu.Lock()
+	if c.keptListener != nil {
+		_ = c.keptListener.Close()
+	}
+	c.keptListener = kept
+	c.sessMu.Unlock()
+}
+
+// ResumeAccepting undoes StopAccepting: it reopens the kept listener, wrapped as
+// configured, and restarts the accept loop. For a handover that failed after the
+// listeners were sent but before the sessions were.
+func (c *Connector) ResumeAccepting() error {
+	c.sessMu.Lock()
+	kept := c.keptListener
+	c.keptListener = nil
+	c.sessMu.Unlock()
+	if kept == nil {
+		return errors.New("no listener kept by StopAccepting")
+	}
+	defer kept.Close()
+	raw, err := net.FileListener(kept)
+	if err != nil {
+		return err
+	}
+	c.sessMu.Lock()
+	c.stopped = false
+	c.sessMu.Unlock()
+	go c.acceptConnections(c.wrapListener(raw), 0)
+	logrus.Info("Resumed accepting Minecraft client connections")
+	return nil
 }
 
 func (c *Connector) isStopped() bool {
@@ -181,12 +242,13 @@ func (c *Connector) isStopped() bool {
 }
 
 // WaitHandshakes waits up to timeout for every connection to reach the copy phase or
-// end, and returns how many were still before the clean point.
+// end, and returns how many were still before the clean point. A late session counts
+// until its OnCopyPhase hook has returned.
 func (c *Connector) WaitHandshakes(timeout time.Duration) int {
 	deadline := time.Now().Add(timeout)
 	for {
 		c.sessMu.Lock()
-		n := len(c.handshakes)
+		n := len(c.handshakes) + c.lateHooks
 		c.sessMu.Unlock()
 		if n == 0 || !time.Now().Before(deadline) {
 			return n
@@ -200,7 +262,7 @@ func (c *Connector) WaitHandshakes(timeout time.Duration) int {
 // open and skip their close accounting: the adopting process owns both from now on.
 func (c *Connector) PauseAll() []PausedSession {
 	var live []*Session
-	for _, s := range c.Sessions() {
+	for _, s := range c.sessionList() {
 		s.mu.Lock()
 		if s.state == sessionCopying {
 			s.state = sessionPausing
@@ -228,6 +290,11 @@ func pauseSession(s *Session) (PausedSession, bool) {
 	p := PausedSession{Facts: s.Facts, originals: [2]net.Conn{s.Front, s.Back}}
 	p.PendC2B, p.EOFC2B = s.c2b.Pause()
 	p.PendB2C, p.EOFB2C = s.b2c.Pause()
+	// a direction that failed ends the session here, with its error recorded, as the lab does
+	if s.relayErr() != nil {
+		s.verdict <- false
+		return p, false
+	}
 	var err error
 	if p.Front, err = dupConnFile(s.Front, "front"); err == nil {
 		if p.Back, err = dupConnFile(s.Back, "back"); err != nil {
@@ -299,7 +366,6 @@ func (c *Connector) AdoptSession(p PausedSession) error {
 func (c *Connector) runAdopted(s *Session) {
 	f := s.Facts
 	if c.runCopyPhase(s) {
-		c.releaseHandedOver(f.CleanupMetrics)
 		return
 	}
 	_ = s.Front.Close()
@@ -318,14 +384,15 @@ func fileConn(f *os.File) (net.Conn, error) {
 	return net.FileConn(f)
 }
 
-// releaseHandedOver drops a handed-over session from this process's count, so
-// WaitForConnections does not wait on it. Its gauges, notifier and down-scaler
-// belong to the adopting process.
-func (c *Connector) releaseHandedOver(counted bool) {
-	if counted {
-		atomic.AddInt32(&c.totalActiveConnections, -1)
+// relayErr is the error that ended either direction, other than a pause. Call it only
+// after both directions have returned.
+func (s *Session) relayErr() error {
+	for _, r := range []*relayDir{s.c2b, s.b2c} {
+		if r.err != nil && !errors.Is(r.err, errPaused) {
+			return r.err
+		}
 	}
-	c.connectionsCond.Signal()
+	return nil
 }
 
 // countActive adds one session to the active-connection counts and gauges.
@@ -342,6 +409,23 @@ func (c *Connector) countActive(serverAddress, backendHostPort string, scalingTa
 			sanitizeUTF8(playerInfo.Uuid.String()),
 			sanitizeUTF8(serverAddress),
 			1)
+	}
+}
+
+// uncountActive removes one session from the active-connection counts and gauges.
+func (c *Connector) uncountActive(serverAddress, backendHostPort string, scalingTarget ScalingTarget, playerInfo *PlayerInfo) {
+	c.metrics.SetActiveConnections(atomic.AddInt32(&c.totalActiveConnections, -1))
+	c.activeConnections.Decrement(backendHostPort)
+	c.metrics.SetServerActiveConnections(sanitizeUTF8(serverAddress), c.activeConnections.GetCount(backendHostPort))
+	if scalingTarget != nil {
+		c.scaleActiveConnections.Decrement(scalingTarget.ScalingKey())
+	}
+	if c.recordLogins && playerInfo != nil {
+		c.metrics.SetServerActivePlayerCounts(
+			sanitizeUTF8(playerInfo.Name),
+			sanitizeUTF8(playerInfo.Uuid.String()),
+			sanitizeUTF8(serverAddress),
+			0)
 	}
 }
 
@@ -365,11 +449,20 @@ type keyOnlyScalingTarget struct {
 func (t *keyOnlyScalingTarget) ScalingKey() string { return t.key }
 
 // ListenerFile duplicates the game listener's socket: the raw TCP listener, under the
-// PROXY wrapper. Read its fd with SyscallConn().Control, never Fd() (see PausedSession).
+// PROXY wrapper. It works while this process still accepts, and after StopAccepting
+// (from the kept dup). Like PausedSession's files, Fd() on it is safe.
 func (c *Connector) ListenerFile() (*os.File, error) {
 	c.sessMu.Lock()
-	ln := c.listener
+	ln, kept := c.listener, c.keptListener
 	c.sessMu.Unlock()
+	if ln == nil && kept != nil {
+		return dupFile(kept, "listener")
+	}
+	return rawListenerFile(ln)
+}
+
+// rawListenerFile duplicates the socket under ln (under the PROXY wrapper, if any).
+func rawListenerFile(ln net.Listener) (*os.File, error) {
 	if pl, ok := ln.(*proxyproto.Listener); ok {
 		ln = pl.Listener
 	}

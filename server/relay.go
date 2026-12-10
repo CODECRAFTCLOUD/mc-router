@@ -22,6 +22,7 @@ type relayDir struct {
 	pending []byte
 	// sawEOF: src reached EOF. Set before Run means the direction had already ended.
 	sawEOF bool
+	err    error // what Run returned; read only after done is closed
 	paused atomic.Bool
 	done   chan struct{}
 }
@@ -33,7 +34,10 @@ func newRelayDir(src, dst net.Conn) *relayDir {
 // Run copies until src reaches EOF (nil error), an error, or a pause (errPaused).
 // n counts the bytes written to dst.
 func (r *relayDir) Run() (n int64, err error) {
-	defer close(r.done)
+	defer func() {
+		r.err = err
+		close(r.done)
+	}()
 	if pend := r.pending; len(pend) > 0 {
 		r.pending = nil
 		if n, err = r.write(pend, n); err != nil {
