@@ -58,8 +58,11 @@ func (r *RoutesConfigLoader) Load(routesConfigFileName string) error {
 	return nil
 }
 
+// Reload re-reads the routes config file, on SIGHUP. Without one (the router then has
+// no loader, r is nil) it is a logged no-op.
 func (r *RoutesConfigLoader) Reload() error {
 	if !r.isEnabled() {
+		logrus.Info("Reload requested, but there is no routes config file to re-load")
 		return nil
 	}
 
@@ -158,8 +161,9 @@ func (r *RoutesConfigLoader) SaveRoutes() {
 	logrus.Info("Saved routes config")
 }
 
+// isEnabled is false for a nil loader too: a router without --routes-config has none.
 func (r *RoutesConfigLoader) isEnabled() bool {
-	return r.fileName != ""
+	return r != nil && r.fileName != ""
 }
 
 func (r *RoutesConfigLoader) readFile() (*RoutesConfigSchema, error) {

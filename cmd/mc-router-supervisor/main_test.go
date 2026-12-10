@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -283,27 +284,55 @@ func TestCrashingCurrentFallsBackToTheImage(t *testing.T) {
 	assert.Contains(t, logs.String(), "SUPERVISOR_FALLBACK")
 }
 
-// F2 review M7: SIGHUP to PID 1 goes to the router, as when the router was PID 1, and
-// never ends the supervisor.
-func TestSuperviseForwardsHupAndLivesOn(t *testing.T) {
+// F2 review M7 and the controller's ruling: the supervisor ignores SIGHUP with one log
+// line. Forwarded, it would reach the router's reload, a crash with no routes file.
+func TestSuperviseIgnoresHup(t *testing.T) {
 	dir := t.TempDir()
 	pidfile, marker := filepath.Join(dir, "router.pid"), filepath.Join(dir, "marker")
 	t.Setenv("ZD_HELPER", "hup")
 	t.Setenv("ZD_PIDFILE", pidfile)
 	t.Setenv("ZD_MARKER", marker)
+	var logs syncBuffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	done := make(chan int, 1)
 	go func() { done <- supervise(selfArgv(t), pidfile, "") }()
 	waitPidfile(t, pidfile)
 	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGHUP))
+	time.Sleep(500 * time.Millisecond)
+	_, err := os.Stat(marker)
+	assert.True(t, os.IsNotExist(err), "SIGHUP reached the router")
 	select {
 	case code := <-done:
-		assert.Equal(t, 0, code)
-	case <-time.After(5 * time.Second):
-		t.Fatal("SIGHUP was not forwarded to the router")
+		t.Fatalf("the supervisor returned %d after SIGHUP", code)
+	default:
 	}
-	got, err := os.ReadFile(marker)
-	require.NoError(t, err)
-	assert.Equal(t, "hup", string(got))
+	assert.Equal(t, 1, strings.Count(logs.String(), "SUPERVISOR ignored SIGHUP"), logs.String())
+
+	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM)) // end the helper
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the supervisor did not stop on SIGTERM")
+	}
+}
+
+// syncBuffer is a bytes.Buffer the supervisor's log goroutines and the test share.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 // F2 review I2 (#1561): install waits for the handover's own result, newer than its

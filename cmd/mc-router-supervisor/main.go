@@ -2,8 +2,8 @@
 
 // mc-router-supervisor is PID 1 in the mc-router container (zero-drop roll, spec A1).
 // A handover makes the old router exit while the new one carries on, so PID 1 must
-// outlive any one router: it reaps every child and orphan, forwards SIGINT, SIGTERM and
-// SIGHUP to the routers, and exits once no child is left.
+// outlive any one router: it reaps every child and orphan, forwards SIGINT and SIGTERM
+// to the routers, ignores SIGHUP, and exits once no child is left.
 //
 //	mc-router-supervisor [--pidfile f] [--current f] -- /mc-router <args>
 //	mc-router-supervisor install [--from /mc-router] [--to /zd/next] [--current /zd/current] [--pidfile f] [--result f]
@@ -88,16 +88,15 @@ func supervise(argv []string, pidfile, current string) int {
 	go func() {
 		for s := range sigs {
 			sig := s.(syscall.Signal)
-			mu.Lock()
-			if sig != syscall.SIGHUP {
-				stopSig = sig
-			}
-			c := child
-			mu.Unlock()
 			if sig == syscall.SIGHUP {
-				forward(sig, liveRouter(c, pidfile)) // it reloads its config, as when it was PID 1
+				// caught, so PID 1 lives on; not forwarded: the router's reload is for a
+				// routes file, which the prod router does not have
+				log.Printf("SUPERVISOR ignored SIGHUP")
 				continue
 			}
+			mu.Lock()
+			stopSig = sig
+			mu.Unlock()
 			forward(sig, routers(pidfile)...)
 		}
 	}()
@@ -198,14 +197,6 @@ func routerDied(pid, child int, pidfile string) bool {
 	default:
 		return pid == child
 	}
-}
-
-// liveRouter is the pidfile's pid while it is alive, else the direct child.
-func liveRouter(child int, pidfile string) int {
-	if pid, err := readPid(pidfile); err == nil && syscall.Kill(pid, 0) == nil {
-		return pid
-	}
-	return child
 }
 
 // routers lists every router this supervisor knows: its own children (the router it
