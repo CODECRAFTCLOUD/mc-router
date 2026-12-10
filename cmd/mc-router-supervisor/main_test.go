@@ -4,12 +4,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,7 +34,15 @@ func TestMain(m *testing.M) {
 func helper(mode string) {
 	self, _ := os.Executable()
 	spawn := func(next string) {
-		env := append(envWith("ZD_HELPER", next), fmt.Sprintf("ZD_PARENT=%d", os.Getpid()))
+		// replaced, not appended: a spawned helper that spawns again has a ZD_PARENT, and
+		// Getenv returns the first of a duplicated key
+		var env []string
+		for _, e := range envWith("ZD_HELPER", next) {
+			if !strings.HasPrefix(e, "ZD_PARENT=") {
+				env = append(env, e)
+			}
+		}
+		env = append(env, fmt.Sprintf("ZD_PARENT=%d", os.Getpid()))
 		_, _ = os.StartProcess(self, []string{self}, &os.ProcAttr{Env: env, Files: []*os.File{os.Stdin, os.Stdout, os.Stderr}})
 	}
 	// orphaned waits until the parent that spawned this process has exited, so the
@@ -125,11 +135,17 @@ func helper(mode string) {
 		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
 		spawn("takeover-1")
 		os.Exit(1)
-	case "takeover-1": // serves once its parent died; later hands over to takeover-2 and exits 0
+	case "takeover-1": // takes over while current's first run is up, later hands over to takeover-2
 		orphaned()
-		time.Sleep(300 * time.Millisecond) // the supervisor saw the old router die while it held the pidfile
+		for { // files, not sleeps, order the steps: a race-built helper starts slowly under load
+			if _, err := os.Stat(os.Getenv("ZD_COUNTER")); err == nil {
+				break // the supervisor restarted from current after the old router died
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
-		time.Sleep(1500 * time.Millisecond) // a restart from current crashes meanwhile, as on EADDRINUSE
+		_ = os.WriteFile(marker+".t1", nil, 0o644) // current's first run crashes now
+		time.Sleep(500 * time.Millisecond)
 		spawn("takeover-2")
 		for {
 			if pid, err := readPid(pidfile); err == nil && pid != os.Getpid() {
@@ -139,7 +155,11 @@ func helper(mode string) {
 		}
 	case "takeover-2": // takes the pidfile, then crashes once its parent has exited
 		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
-		orphaned()
+		parent, _ := strconv.Atoi(os.Getenv("ZD_PARENT"))
+		// reaped, not only exited: the supervisor must see takeover-1 go while this one lives
+		for i := 0; i < 2000 && !errors.Is(syscall.Kill(parent, 0), syscall.ESRCH); i++ {
+			time.Sleep(5 * time.Millisecond)
+		}
 		time.Sleep(300 * time.Millisecond)
 		os.Exit(1)
 	case "exit1": // a router that crashes
@@ -419,10 +439,13 @@ func TestQuickCrashCountResetsWhenARouterTakesOverByHandover(t *testing.T) {
 	dir := t.TempDir()
 	pidfile, marker, current := filepath.Join(dir, "router.pid"), filepath.Join(dir, "marker"), filepath.Join(dir, "current")
 	counter := filepath.Join(dir, "runs")
-	// runs 1-3 crash at once, run 4 exits clean
-	script := fmt.Sprintf("#!/bin/sh\nn=$(cat %[1]s 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > %[1]s\n[ \"$n\" -ge 4 ] && exit 0\nexit 1\n", counter)
+	// run 1 crashes once takeover-1 holds the pidfile, runs 2-3 crash at once, run 4 exits clean
+	script := fmt.Sprintf("#!/bin/sh\nn=$(cat %[1]s 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > %[1]s\n"+
+		"[ \"$n\" = 1 ] && for i in $(seq 200); do [ -e %[2]s.t1 ] && break; sleep 0.05; done\n"+
+		"[ \"$n\" -ge 4 ] && exit 0\nexit 1\n", counter, marker)
 	require.NoError(t, os.WriteFile(current, []byte(script), 0o755))
 	t.Setenv("ZD_HELPER", "old-dies")
+	t.Setenv("ZD_COUNTER", counter)
 	t.Setenv("ZD_PIDFILE", pidfile)
 	t.Setenv("ZD_MARKER", marker)
 	var logs syncBuffer
