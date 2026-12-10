@@ -299,6 +299,7 @@ func (g *Guard) restorePending(ctx context.Context, now time.Time) {
 		if !ok || !(sv.pending || sv.retry) {
 			continue
 		}
+		wasPending := sv.pending
 		sv.pending = false
 		if sv.retry = err != nil && sv.det.warm > 0; err == nil {
 			if raw, ok := vs[i].(string); ok {
@@ -306,8 +307,10 @@ func (g *Guard) restorePending(ctx context.Context, now time.Time) {
 			}
 			applyClearLocked(sv, vs[len(ids)+i])
 		}
-		// the entry is ready now: carry over the shared attack read while it was routed only
-		if r := g.routed[id]; r != nil {
+		// the entry is ready now: carry over the shared attack read while it was
+		// routed only. Only on this step: once ready, save keeps sv.shared fresh
+		// and r.since is no longer read, so a retry must not put it back.
+		if r := g.routed[id]; r != nil && wasPending {
 			sv.shared = r.since > max(sv.cleared, r.cleared)
 		}
 	}

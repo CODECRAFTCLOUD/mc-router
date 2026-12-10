@@ -641,3 +641,45 @@ func TestGuardSharedValueWithoutNodeIsNotShared(t *testing.T) {
 	b.g.save(t.Context())
 	assert.False(t, b.g.UnderAttack(gid))
 }
+
+// firstJoinRestoreFails gives B a routed gid whose first join's restore read
+// fails, so its entry is ready with the restore retried each tick.
+func firstJoinRestoreFails(t *testing.T, b *guardFixture, mr *miniredis.Miniredis) {
+	b.g.Attempt(gid, "198.51.100.1", false)
+	mr.SetError("LOADING")
+	b.second(t)
+	mr.SetError("")
+	require.True(t, b.g.servers[gid].retry)
+}
+
+// Re-review N-1 (probe R1): a retry tick must not overwrite the save's fresh
+// read with the routed read from before the entry was ready.
+func TestGuardRetryTickKeepsASharedAttackReadBySave(t *testing.T) {
+	a, mr := newGuard(t)
+	a.warm(t, gid)
+	b := newGuardOn(t, mr, "node-b", a.clk.now(), false)
+	b.g.Track(gid)
+	b.g.SaveForTest(t.Context()) // no key yet
+	firstJoinRestoreFails(t, b, mr)
+	a.g.ForceAttackForTest(gid)
+	a.g.save(t.Context())
+	b.g.save(t.Context())
+	require.True(t, b.g.UnderAttack(gid))
+	b.second(t)
+	assert.True(t, b.g.UnderAttack(gid), "still under attack after the retry tick")
+}
+
+// Re-review N-1 (probe R2): nor does it bring back an attack the save read as lapsed.
+func TestGuardRetryTickKeepsALapsedAttackLapsed(t *testing.T) {
+	_, mr := attackingReplica(t)
+	b := newGuardOn(t, mr, "node-b", t0, false)
+	b.g.Track(gid)
+	b.g.SaveForTest(t.Context())
+	require.True(t, b.g.UnderAttack(gid))
+	firstJoinRestoreFails(t, b, mr)
+	mr.Del(sharedKey)
+	b.g.save(t.Context())
+	require.False(t, b.g.UnderAttack(gid))
+	b.second(t)
+	assert.False(t, b.g.UnderAttack(gid), "a lapsed attack stays lapsed after the retry tick")
+}
