@@ -91,7 +91,8 @@ func newServer(ctx context.Context, config *Config, handover bool) (*Server, err
 		// mc-router's /metrics serves the default registry (api_server.go)
 		botMetrics = botguard.NewMetrics(prometheus.DefaultRegisterer, "mc_router", false)
 		botGuard = botguard.New(botguard.Config{Router: "mc-router", Node: config.NodeName,
-			Defaults: botguard.Settings{JavaMitigation: config.BotJavaMitigation, K: config.BotK, Floor: config.BotFloor}},
+			Defaults: botguard.Settings{JavaMitigation: config.BotJavaMitigation, K: config.BotK, Floor: config.BotFloor,
+				ConnRateLimit: config.ConnectionRateLimit, ConnRateLimitPerIP: config.ConnRateLimitPerIP}},
 			botStore, botMetrics)
 		routes.WithBotTracker(botGuard)
 		go botGuard.Run(ctx)
@@ -364,15 +365,24 @@ func (s *Server) WithRoutesListener(listener RoutesListener) {
 // Run will run the server until the context is done or a fatal error occurs, so this should be
 // in a go routine.
 func (s *Server) Run() {
+	connRateLimit, connRateLimitPerIP := s.config.ConnectionRateLimit, s.config.ConnRateLimitPerIP
+	if s.guard != nil {
+		// the store's settings key overrides the flags; a handover's Reload has read it
+		st := s.guard.Settings()
+		connRateLimit, connRateLimitPerIP = st.ConnRateLimit, st.ConnRateLimitPerIP
+	}
 	err := s.connector.StartAcceptingConnections(
 		net.JoinHostPort("", strconv.Itoa(s.config.Port)),
-		s.config.ConnectionRateLimit,
-		s.config.ConnRateLimitPerIP,
+		connRateLimit,
+		connRateLimitPerIP,
 		s.config.MetricsRateLimitPeriod,
 	)
 	if err != nil {
 		logrus.WithError(err).Error("Could not start accepting connections")
 		return
+	}
+	if s.guard != nil {
+		followGuardRates(s.guard, s.connector.connRateLimiter)
 	}
 
 	for {
@@ -406,4 +416,17 @@ func validateBotConfig(config *Config) error {
 		return fmt.Errorf("--bot-floor must be between 1 and 100, got %d", config.BotFloor)
 	}
 	return nil
+}
+
+// followGuardRates applies the guard's connection rate limits to l now and after
+// each settings poll that changes them.
+func followGuardRates(g *botguard.Guard, l *connRateLimiter) {
+	g.OnSettings(func(st botguard.Settings) {
+		l.SetRates(st.ConnRateLimit, st.ConnRateLimitPerIP)
+		logrus.WithField("perSecond", st.ConnRateLimit).WithField("perSecondPerIP", st.ConnRateLimitPerIP).
+			Info("Limiting new connections")
+	})
+	// a poll that ended before OnSettings is not replayed
+	st := g.Settings()
+	l.SetRates(st.ConnRateLimit, st.ConnRateLimitPerIP)
 }

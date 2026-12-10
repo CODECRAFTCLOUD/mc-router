@@ -78,3 +78,39 @@ func TestConnRateLimiterEvictsIdleSources(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, 1, l.tracked(), "the idle source should have been swept")
 }
+
+// limits reads the limiter's rates per second, 0 for a tier that is off.
+func (l *connRateLimiter) limits() (global, perIP float64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.global != nil {
+		global = float64(l.global.Limit())
+	}
+	return global, float64(l.perIPRate)
+}
+
+func TestSetRatesAppliesToExistingIPs(t *testing.T) {
+	l := newConnRateLimiter(1000, 5)
+	now := time.Now()
+	ip := netip.MustParseAddr("203.0.113.7")
+	for range 20 { // the burst of 4x5
+		ok, _, _ := l.allow(ip, now)
+		require.True(t, ok)
+	}
+	ok, _, _ := l.allow(ip, now)
+	require.False(t, ok, "the burst is spent")
+
+	l.SetRates(100, 50)
+	allowed := 0
+	for range 100 {
+		if ok, _, _ := l.allow(ip, now.Add(time.Second)); ok {
+			allowed++
+		}
+	}
+	// SetLimit advances the bucket by the wall clock, past now: up to one token less
+	assert.InDelta(t, 50, allowed, 1, "a second at the new rate, not 5")
+	assert.Equal(t, 1, l.tracked(), "the same entry, not a fresh one with a full burst")
+	global, perIP := l.limits()
+	assert.Equal(t, 100.0, global)
+	assert.Equal(t, 50.0, perIP)
+}

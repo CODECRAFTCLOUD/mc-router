@@ -348,8 +348,11 @@ func (c *Connector) rateLimitMetrics(period time.Duration) {
 		case <-c.ctx.Done():
 			return
 		case <-ticker.C:
-			if c.connRateLimiter != nil && c.connRateLimiter.global != nil {
-				c.metrics.SetRateLimitAvailable(int64(c.connRateLimiter.global.Tokens()))
+			if c.connRateLimiter == nil {
+				continue
+			}
+			if tokens, ok := c.connRateLimiter.globalTokens(); ok {
+				c.metrics.SetRateLimitAvailable(int64(tokens))
 			}
 		}
 	}

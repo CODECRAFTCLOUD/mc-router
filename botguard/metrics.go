@@ -20,6 +20,7 @@ type Metrics struct {
 	mitigationEnabled      prometheus.Gauge
 	storeErrors            *prometheus.CounterVec // op
 	settingsMissing        prometheus.Counter
+	settingsRejected       *prometheus.CounterVec // field
 
 	// JoinAttempts is server_id, source ("known"|"unknown") and, on the
 	// NetherNet router, entrance ("host"|"legacy"). Guard.Attempt counts the
@@ -65,13 +66,15 @@ func NewMetrics(reg prometheus.Registerer, prefix string, nethernet bool) *Metri
 			Help: "Router state store calls that failed or timed out, by operation."}, []string{"op"}),
 		settingsMissing: prometheus.NewCounter(prometheus.CounterOpts{Namespace: prefix, Name: "settings_missing_total",
 			Help: "Settings polls that found no settings key while the store answered."}),
+		settingsRejected: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "settings_rejected_total",
+			Help: "Settings polls that read a field outside its bounds; the field took its flag value."}, []string{"field"}),
 		JoinAttempts: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "join_attempts_total",
 			Help: "Join attempts by known-good or unknown source."}, join),
 		KnownGoodAdded: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "known_good_added_total",
 			Help: "Sources this server's sessions added to the known-good set."}, sid),
 	}
 	cs := []prometheus.Collector{m.attackActive, m.attackStartedStoreDown, m.attackSeconds, m.flaggedSeconds,
-		m.unknownSources, m.botScore, m.mitigationEnabled, m.storeErrors, m.settingsMissing, m.JoinAttempts, m.KnownGoodAdded}
+		m.unknownSources, m.botScore, m.mitigationEnabled, m.storeErrors, m.settingsMissing, m.settingsRejected, m.JoinAttempts, m.KnownGoodAdded}
 	if !nethernet {
 		m.BotChallenge = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "bot_challenge_total",
 			Help: "Java join attempts challenged while the server was under attack, by result: kicked, passed (waited, or within the source's pass) or store_error (let through on a store error)."},

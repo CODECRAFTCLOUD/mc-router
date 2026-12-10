@@ -29,6 +29,10 @@ type Settings struct {
 	BedrockMitigation bool    `json:"bedrockMitigation"`
 	K                 float64 `json:"k"`
 	Floor             int     `json:"floor"`
+	// The connection rate limits per second, global and per source IP; only
+	// mc-router applies them.
+	ConnRateLimit      int `json:"connRateLimit"`
+	ConnRateLimitPerIP int `json:"connRateLimitPerIp"`
 }
 
 type Config struct {
@@ -94,6 +98,9 @@ type Guard struct {
 	loadedOnce sync.Once
 
 	savesStopped atomic.Bool // SaveNow ran for a handover: Run's periodic saves stop
+
+	onSettings func(Settings) // under mu
+	notifyMu   sync.Mutex     // one onSettings call at a time, so polls that overlap deliver in order
 }
 
 // New panics when cfg.Node is empty: every replica would then share one state
@@ -185,6 +192,26 @@ func (g *Guard) UnderAttack(serverID string) bool {
 	}
 	r := g.routed[serverID]
 	return r != nil && r.since > r.cleared
+}
+
+// OnSettings sets fn, called with the settings after each poll that changed them.
+// A poll that ended before OnSettings is not replayed: read Settings after it.
+func (g *Guard) OnSettings(fn func(Settings)) {
+	g.mu.Lock()
+	g.onSettings = fn
+	g.mu.Unlock()
+}
+
+// notifySettings calls onSettings with the settings as they are now.
+func (g *Guard) notifySettings() {
+	g.notifyMu.Lock()
+	defer g.notifyMu.Unlock()
+	g.mu.Lock()
+	fn, s := g.onSettings, g.settings
+	g.mu.Unlock()
+	if fn != nil {
+		fn(s)
+	}
 }
 
 func (g *Guard) Settings() Settings {
@@ -558,18 +585,24 @@ func (g *Guard) poll(ctx context.Context) error {
 	b, found, err := g.st.get(ctx, "settings", "settings")
 	readErr := err
 	g.mu.Lock()
+	before := g.settings
 	switch {
 	case err != nil:
 	case !found:
 		g.m.settingsMissing.Inc()
 	default:
-		if s, err := decodeSettings(b, g.settings, g.cfg.Defaults); err != nil {
+		s, rejected, err := decodeSettings(b, g.settings, g.cfg.Defaults)
+		if err != nil {
 			g.m.settingsMissing.Inc()
 			logrus.WithError(err).Warn("botguard: unreadable settings key; keeping the last settings")
 		} else {
 			g.settings = s
 		}
+		for _, field := range rejected {
+			g.m.settingsRejected.WithLabelValues(field).Inc()
+		}
 	}
+	changed := g.settings != before
 	g.setMitigationGauge(g.settings)
 	var ids []string
 	for id, sv := range g.servers {
@@ -578,6 +611,9 @@ func (g *Guard) poll(ctx context.Context) error {
 		}
 	}
 	g.mu.Unlock()
+	if changed {
+		g.notifySettings()
+	}
 	if len(ids) == 0 {
 		return readErr
 	}
@@ -616,20 +652,24 @@ func b2f(b bool) float64 {
 }
 
 // decodeSettings reads the settings key over last, so a field the key lacks
-// keeps its last value. k and floor are JSON numbers; floor is truncated. A k
-// or floor outside the API's bounds (k 2-20, floor 1-100) takes its value from
-// defaults, the startup flags.
-func decodeSettings(b []byte, last, defaults Settings) (Settings, error) {
+// keeps its last value. The numbers are JSON numbers; the integer ones are
+// truncated. A k or floor outside the API's bounds (k 2-20, floor 1-100), or a
+// rate limit outside the owner's (global 50-100000, per IP 2-1000 per second),
+// takes its value from defaults, the startup flags. rejected names the rate
+// limit fields that did, for the settings_rejected_total metric.
+func decodeSettings(b []byte, last, defaults Settings) (s Settings, rejected []string, err error) {
 	var raw struct {
-		JavaMitigation    *bool    `json:"javaMitigation"`
-		BedrockMitigation *bool    `json:"bedrockMitigation"`
-		K                 *float64 `json:"k"`
-		Floor             *float64 `json:"floor"`
+		JavaMitigation     *bool    `json:"javaMitigation"`
+		BedrockMitigation  *bool    `json:"bedrockMitigation"`
+		K                  *float64 `json:"k"`
+		Floor              *float64 `json:"floor"`
+		ConnRateLimit      *float64 `json:"connRateLimit"`
+		ConnRateLimitPerIP *float64 `json:"connRateLimitPerIp"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
-		return last, err
+		return last, nil, err
 	}
-	s := last
+	s = last
 	if raw.JavaMitigation != nil {
 		s.JavaMitigation = *raw.JavaMitigation
 	}
@@ -648,7 +688,20 @@ func decodeSettings(b []byte, last, defaults Settings) (Settings, error) {
 			s.Floor = int(*raw.Floor)
 		}
 	}
-	return s, nil
+	rateField := func(v *float64, lo, hi float64, field string, dst *int, flag int) {
+		if v == nil {
+			return
+		}
+		*dst = flag
+		if within(*v, lo, hi) {
+			*dst = int(*v)
+		} else {
+			rejected = append(rejected, field)
+		}
+	}
+	rateField(raw.ConnRateLimit, 50, 100000, "connRateLimit", &s.ConnRateLimit, defaults.ConnRateLimit)
+	rateField(raw.ConnRateLimitPerIP, 2, 1000, "connRateLimitPerIp", &s.ConnRateLimitPerIP, defaults.ConnRateLimitPerIP)
+	return s, rejected, nil
 }
 
 // within reports whether lo <= v <= hi; NaN never is.

@@ -21,12 +21,13 @@ import (
 // short, so a flood costs one accept+close per connection instead of blocking
 // everyone behind it.
 type connRateLimiter struct {
+	mu sync.Mutex // also guards the rates, which SetRates changes at runtime
+
 	global *rate.Limiter
 
 	perIPRate  rate.Limit
 	perIPBurst int
 
-	mu        sync.Mutex
 	perIP     map[netip.Addr]*ipLimiter
 	lastSweep time.Time
 }
@@ -53,16 +54,46 @@ const (
 // disables that tier.
 func newConnRateLimiter(globalPerSec, perIPPerSec int) *connRateLimiter {
 	l := &connRateLimiter{perIP: make(map[netip.Addr]*ipLimiter)}
-
-	if globalPerSec > 0 {
-		l.global = rate.NewLimiter(rate.Limit(globalPerSec), globalPerSec*2)
-	}
-	if perIPPerSec > 0 {
-		l.perIPRate = rate.Limit(perIPPerSec)
-		l.perIPBurst = perIPPerSec * 4
-	}
-
+	l.SetRates(globalPerSec, perIPPerSec)
 	return l
+}
+
+// SetRates changes the rates per second (bursts 2x global, 4x per IP; <= 0 turns
+// the tier off). The buckets already held keep their tokens and take the new
+// rates, so an IP already seen does not start again with a full burst.
+func (l *connRateLimiter) SetRates(globalPerSec, perIPPerSec int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	switch {
+	case globalPerSec <= 0:
+		l.global = nil
+	case l.global == nil:
+		l.global = rate.NewLimiter(rate.Limit(globalPerSec), globalPerSec*2)
+	default:
+		l.global.SetLimit(rate.Limit(globalPerSec))
+		l.global.SetBurst(globalPerSec * 2)
+	}
+
+	l.perIPRate, l.perIPBurst = 0, 0
+	if perIPPerSec > 0 {
+		l.perIPRate, l.perIPBurst = rate.Limit(perIPPerSec), perIPPerSec*4
+	}
+	for _, entry := range l.perIP {
+		entry.limiter.SetLimit(l.perIPRate)
+		entry.limiter.SetBurst(l.perIPBurst)
+	}
+}
+
+// globalTokens reports the global tier's available tokens, ok false when it is off.
+func (l *connRateLimiter) globalTokens() (tokens float64, ok bool) {
+	l.mu.Lock()
+	global := l.global
+	l.mu.Unlock()
+	if global == nil {
+		return 0, false
+	}
+	return global.Tokens(), true
 }
 
 // allow reports whether a connection from addr may proceed. scope names the
@@ -77,13 +108,16 @@ func (l *connRateLimiter) allow(addr netip.Addr, now time.Time) (ok bool, scope 
 	// NOTE: this assumes real client IPs reach us — with --use-proxy-protocol
 	// they do. Without it every external client would share the relay's IP and
 	// the per-IP tier would throttle them collectively.
-	if l.perIPRate > 0 && !addr.IsPrivate() && !addr.IsLoopback() && !addr.IsLinkLocalUnicast() {
+	l.mu.Lock()
+	global, perIPOn := l.global, l.perIPRate > 0
+	l.mu.Unlock()
+	if perIPOn && !addr.IsPrivate() && !addr.IsLoopback() && !addr.IsLinkLocalUnicast() {
 		if allowed, shouldLog := l.allowIP(addr, now); !allowed {
 			return false, "per_ip", shouldLog
 		}
 	}
 
-	if l.global != nil && !l.global.AllowN(now, 1) {
+	if global != nil && !global.AllowN(now, 1) {
 		return false, "global", true
 	}
 

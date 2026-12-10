@@ -799,3 +799,108 @@ func TestGuardSettingsLoadedAfterTheFirstPoll(t *testing.T) {
 		t.Fatal("SettingsLoaded did not close after the first poll")
 	}
 }
+
+// rateFlags are the connection rate limit flags of the rate settings tests.
+var rateFlags = Settings{K: defaultK, Floor: defaultFloor, ConnRateLimit: 200, ConnRateLimitPerIP: 5}
+
+func newRateGuard(t *testing.T, mr *miniredis.Miniredis) *guardFixture {
+	t.Helper()
+	st, err := newLogicStore(t, mr.Addr())
+	require.NoError(t, err)
+	reg := prometheus.NewRegistry()
+	m := NewMetrics(reg, "mc_router", false)
+	clk := &testClock{t: t0}
+	g := New(Config{Router: "mc-router", Node: "node-a", Defaults: rateFlags, Now: clk.now}, st, m)
+	return &guardFixture{g: g, clk: clk, m: m, reg: reg}
+}
+
+func TestDecodeRateFieldsInBounds(t *testing.T) {
+	mr := miniredis.RunT(t)
+	f := newRateGuard(t, mr)
+	for _, c := range []struct {
+		v             string
+		global, perIP int
+	}{
+		{`{"connRateLimit":1000,"connRateLimitPerIp":20}`, 1000, 20},
+		{`{"connRateLimit":50,"connRateLimitPerIp":2}`, 50, 2},
+		{`{"connRateLimit":100000,"connRateLimitPerIp":1000}`, 100000, 1000},
+	} {
+		require.NoError(t, mr.Set("settings", c.v))
+		f.g.poll(t.Context())
+		s := f.g.Settings()
+		assert.Equal(t, c.global, s.ConnRateLimit, c.v)
+		assert.Equal(t, c.perIP, s.ConnRateLimitPerIP, c.v)
+	}
+	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.settingsRejected.WithLabelValues("connRateLimit")))
+	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.settingsRejected.WithLabelValues("connRateLimitPerIp")))
+}
+
+// A value out of the owner's bounds (global 50-100000, per IP 2-1000) takes the
+// flag value, not the last value read, and is counted.
+func TestDecodeRateFieldsOutOfBounds(t *testing.T) {
+	mr := miniredis.RunT(t)
+	f := newRateGuard(t, mr)
+	for i, v := range []string{`0`, `49`, `100001`} {
+		require.NoError(t, mr.Set("settings", `{"connRateLimit":1000}`))
+		f.g.poll(t.Context())
+		require.Equal(t, 1000, f.g.Settings().ConnRateLimit)
+		require.NoError(t, mr.Set("settings", `{"connRateLimit":`+v+`}`))
+		f.g.poll(t.Context())
+		assert.Equal(t, rateFlags.ConnRateLimit, f.g.Settings().ConnRateLimit, v)
+		assert.Equal(t, float64(i+1), testutil.ToFloat64(f.m.settingsRejected.WithLabelValues("connRateLimit")), v)
+	}
+	for i, v := range []string{`0`, `1`, `1001`} {
+		require.NoError(t, mr.Set("settings", `{"connRateLimitPerIp":20}`))
+		f.g.poll(t.Context())
+		require.Equal(t, 20, f.g.Settings().ConnRateLimitPerIP)
+		require.NoError(t, mr.Set("settings", `{"connRateLimitPerIp":`+v+`}`))
+		f.g.poll(t.Context())
+		assert.Equal(t, rateFlags.ConnRateLimitPerIP, f.g.Settings().ConnRateLimitPerIP, v)
+		assert.Equal(t, float64(i+1), testutil.ToFloat64(f.m.settingsRejected.WithLabelValues("connRateLimitPerIp")), v)
+	}
+}
+
+// An older API writes only k and floor: the rate limits keep the flag values.
+func TestDecodeRateFieldsAbsent(t *testing.T) {
+	mr := miniredis.RunT(t)
+	f := newRateGuard(t, mr)
+	require.NoError(t, mr.Set("settings", `{"k":4,"floor":7}`))
+	f.g.poll(t.Context())
+	want := rateFlags
+	want.K, want.Floor = 4, 7
+	assert.Equal(t, want, f.g.Settings())
+	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.settingsRejected.WithLabelValues("connRateLimit")))
+}
+
+func TestOnSettingsCalledAfterAPollThatChangedThem(t *testing.T) {
+	mr := miniredis.RunT(t)
+	f := newRateGuard(t, mr)
+	var got []Settings
+	f.g.OnSettings(func(s Settings) { got = append(got, s) })
+
+	f.g.poll(t.Context()) // no key: nothing changed
+	assert.Empty(t, got)
+
+	require.NoError(t, mr.Set("settings", `{"connRateLimit":1000,"connRateLimitPerIp":20}`))
+	f.g.poll(t.Context())
+	f.g.poll(t.Context()) // the same key again: no call
+	want := rateFlags
+	want.ConnRateLimit, want.ConnRateLimitPerIP = 1000, 20
+	assert.Equal(t, []Settings{want}, got)
+}
+
+// The process taking over in a handover starts from the flags and reads the same
+// key in Reload: it ends with the old process's limits and tells OnSettings.
+func TestReloadTakesTheStoredRates(t *testing.T) {
+	mr := miniredis.RunT(t)
+	old := newRateGuard(t, mr)
+	require.NoError(t, mr.Set("settings", `{"connRateLimit":3000,"connRateLimitPerIp":30}`))
+	old.g.poll(t.Context())
+
+	next := newRateGuard(t, mr)
+	var got []Settings
+	next.g.OnSettings(func(s Settings) { got = append(got, s) })
+	require.NoError(t, next.g.Reload(t.Context()))
+	assert.Equal(t, old.g.Settings(), next.g.Settings())
+	assert.Equal(t, []Settings{old.g.Settings()}, got)
+}
