@@ -14,6 +14,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -291,6 +292,9 @@ func install(from, to, current, pidfile, result string, wait time.Duration) (old
 		return old, r, fmt.Errorf("signal pid %d: %w", old, err)
 	}
 	for ; ; time.Sleep(100 * time.Millisecond) {
+		// looked at before the result: a router writes its result and then exits. Gone
+		// means reaped, which the supervisor (PID 1) does at once.
+		gone := errors.Is(syscall.Kill(old, 0), syscall.ESRCH)
 		// a result from an earlier install is older than this one's start
 		if r, err = readResult(result); err == nil && r.at > start.UnixNano() {
 			if !r.ok {
@@ -298,6 +302,9 @@ func install(from, to, current, pidfile, result string, wait time.Duration) (old
 			}
 			// the new binary serves now: a crash restarts it, not the image's
 			return old, r, copyExec(to, current)
+		}
+		if gone {
+			return old, r, fmt.Errorf("reason=old-exited: pid %d exited without writing a handover result (see the router log)", old)
 		}
 		if time.Since(start) > wait {
 			return old, r, fmt.Errorf("no handover result in %s after %v; pid %d may be hung (see the router log)", result, wait, old)

@@ -66,6 +66,16 @@ func helper(mode string) {
 		case <-time.After(10 * time.Second):
 			os.Exit(1)
 		}
+	case "usr2-die": // a router that dies on SIGUSR2 before it writes any result (an OOM kill)
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGUSR2)
+		_ = os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o644)
+		select {
+		case <-ch:
+			os.Exit(137)
+		case <-time.After(10 * time.Second):
+			os.Exit(1)
+		}
 	case "usr2", "usr2-abort": // a router that hands over on SIGUSR2 and writes the result
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGUSR2)
@@ -361,4 +371,19 @@ func TestInstallGivesUpAtItsCap(t *testing.T) {
 	_, _, err := install(selfArgv(t)[0], filepath.Join(dir, "next"), filepath.Join(dir, "current"), pidfile,
 		filepath.Join(dir, "handover.result"), 300*time.Millisecond)
 	require.ErrorContains(t, err, "no handover result")
+}
+
+// Controller ruling: when the old router dies without writing a result, install stops
+// at once; the 10-minute cap is only for a router that is alive but hung.
+func TestInstallStopsWhenTheOldRouterDiesWithoutAResult(t *testing.T) {
+	dir := t.TempDir()
+	pidfile, current := filepath.Join(dir, "router.pid"), filepath.Join(dir, "current")
+	cmd := startUsr2(t, "usr2-die", pidfile, filepath.Join(dir, "handover.result"))
+	go func() { _ = cmd.Wait() }() // reaped, as the supervisor does in the pod
+	t0 := time.Now()
+	_, _, err := install(selfArgv(t)[0], filepath.Join(dir, "next"), current, pidfile, filepath.Join(dir, "handover.result"), time.Minute)
+	require.ErrorContains(t, err, "reason=old-exited")
+	assert.Less(t, time.Since(t0), 5*time.Second, "install waited on a dead router")
+	_, err = os.Stat(current)
+	assert.True(t, os.IsNotExist(err))
 }
