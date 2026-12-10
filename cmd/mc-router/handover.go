@@ -542,21 +542,26 @@ func receiveSessions(conn *handover.Conn, s *server.Server, cfg *CliConfig, thei
 			if err == nil {
 				err = conn.SendTaken(len(batch))
 			}
-			if err != nil {
-				// without the receipt the old process takes these back: adopting them too would relay twice
+			// without the receipt a live old process takes these back, and adopting them
+			// too would relay twice; a gone one cannot, so they live only here now
+			if err != nil && !oldGone(err) {
 				for _, p := range batch {
 					p.Close()
 				}
-				takeOver(cfg, "handover: receiving sessions", err)
+				takeOver(cfg, "handover: receiving sessions", err) // exits
 				return
 			}
 			for _, p := range batch {
-				if err := s.Connector().AdoptSession(p); err != nil {
-					logrus.WithError(err).WithField("client", p.Facts.ClientAddr).Error("handover: could not adopt a session")
+				if aerr := s.Connector().AdoptSession(p); aerr != nil {
+					logrus.WithError(aerr).WithField("client", p.Facts.ClientAddr).Error("handover: could not adopt a session")
 				} else {
 					pairs++
 				}
 				p.Close()
+			}
+			if err != nil {
+				takeOver(cfg, "handover: receiving sessions", err)
+				return
 			}
 			if mainBatchIn.IsZero() {
 				mainBatchIn = time.Now()

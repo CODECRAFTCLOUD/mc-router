@@ -31,6 +31,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/itzg/mc-router/handover"
+	"github.com/itzg/mc-router/server"
 	"github.com/pires/go-proxyproto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -547,16 +548,27 @@ func TestHandoverRefusesAnIncompatibleChild(t *testing.T) {
 	assert.Contains(t, log, "fakechild: no shared handover protocol")
 }
 
-// F2 review I4 and M2: this test plays the old process. The new process serves the API
-// as soon as it has the listeners; on an error of its own it exits non-zero and leaves
-// the pidfile naming the old process.
-func TestHandoverChildErrorKeepsThePidfile(t *testing.T) {
+// oldSide is the test playing the old process of a handover to a real v1 child.
+type oldSide struct {
+	ours           *handover.Conn
+	raw            int // a duplicate of ours's socket, for shutdown
+	cmd            *exec.Cmd
+	exited         chan error
+	pidfile, self  string
+	backend, logAt string
+}
+
+func (o *oldSide) logs() string { b, _ := os.ReadFile(o.logAt); return string(b) }
+
+// playOld starts v1 with --adopt-fd 3 and takes it through hello, ready and the
+// listeners, so it serves the game and API listeners the test made.
+func playOld(t *testing.T) *oldSide {
 	dir := t.TempDir()
-	pidfile, logAt := filepath.Join(dir, "router.pid"), filepath.Join(dir, "router.log")
-	self := strconv.Itoa(os.Getpid())
-	require.NoError(t, os.WriteFile(pidfile, []byte(self), 0o644))
+	o := &oldSide{pidfile: filepath.Join(dir, "router.pid"), logAt: filepath.Join(dir, "router.log"),
+		self: strconv.Itoa(os.Getpid()), backend: startBackend(t), exited: make(chan error, 1)}
+	require.NoError(t, os.WriteFile(o.pidfile, []byte(o.self), 0o644))
 	routes := filepath.Join(dir, "routes.json")
-	require.NoError(t, os.WriteFile(routes, fmt.Appendf(nil, `{"mappings":{%q:%q}}`, host, startBackend(t)), 0o644))
+	require.NoError(t, os.WriteFile(routes, fmt.Appendf(nil, `{"mappings":{%q:%q}}`, host, o.backend), 0o644))
 	game, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer game.Close()
@@ -570,48 +582,111 @@ func TestHandoverChildErrorKeepsThePidfile(t *testing.T) {
 
 	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	require.NoError(t, err)
+	o.raw, err = syscall.Dup(fds[0])
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Close(o.raw) })
 	theirs := os.NewFile(uintptr(fds[1]), "child")
-	ours, err := handover.NewConn(os.NewFile(uintptr(fds[0]), "old"))
+	o.ours, err = handover.NewConn(os.NewFile(uintptr(fds[0]), "old"))
 	require.NoError(t, err)
-	defer ours.Close()
-	logf, err := os.Create(logAt)
+	t.Cleanup(func() { _ = o.ours.Close() })
+	logf, err := os.Create(o.logAt)
 	require.NoError(t, err)
-	defer logf.Close()
+	t.Cleanup(func() { _ = logf.Close() })
 	_, port, _ := net.SplitHostPort(game.Addr().String())
-	cmd := exec.Command(build(t, "v1"), "--port="+port, "--api-binding="+api.Addr().String(), "--routes-config="+routes,
-		"--handover-pidfile="+pidfile, "--handover-result="+filepath.Join(dir, "handover.result"), "--adopt-fd", "3")
-	cmd.ExtraFiles, cmd.Stdout, cmd.Stderr = []*os.File{theirs}, logf, logf
-	require.NoError(t, cmd.Start())
+	o.cmd = exec.Command(build(t, "v1"), "--port="+port, "--api-binding="+api.Addr().String(), "--routes-config="+routes,
+		"--handover-pidfile="+o.pidfile, "--handover-result="+filepath.Join(dir, "handover.result"), "--adopt-fd", "3")
+	o.cmd.ExtraFiles, o.cmd.Stdout, o.cmd.Stderr = []*os.File{theirs}, logf, logf
+	require.NoError(t, o.cmd.Start())
 	_ = theirs.Close()
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
-	logs := func() string { b, _ := os.ReadFile(logAt); return string(b) }
+	go func() { o.exited <- o.cmd.Wait() }()
+	t.Cleanup(func() {
+		_ = o.cmd.Process.Kill()
+		if t.Failed() {
+			t.Logf("router log:\n%s", o.logs())
+		}
+	})
 
-	_ = ours.SetDeadline(time.Now().Add(20 * time.Second))
-	require.NoError(t, ours.SendHello(handover.Hello{Version: handover.ProtocolVersion, MinVersion: handover.MinProtocolVersion, BinaryVersion: "test-old"}))
-	_, err = ours.RecvHello()
+	_ = o.ours.SetDeadline(time.Now().Add(20 * time.Second))
+	require.NoError(t, o.ours.SendHello(handover.Hello{Version: handover.ProtocolVersion, MinVersion: handover.MinProtocolVersion, BinaryVersion: "test-old"}))
+	_, err = o.ours.RecvHello()
 	require.NoError(t, err)
-	require.NoError(t, ours.RecvReady(), "log:\n%s", logs())
-	require.NoError(t, ours.SendListeners([]*os.File{gameF, apiF}, []string{"game", "api"}))
+	require.NoError(t, o.ours.RecvReady(), "log:\n%s", o.logs())
+	require.NoError(t, o.ours.SendListeners([]*os.File{gameF, apiF}, []string{"game", "api"}))
 	_ = gameF.Close()
 	_ = apiF.Close()
 	probe := &router{t: t, api: api.Addr().String()}
 	require.Eventually(t, func() bool { return probe.apiUp() == nil }, 5*time.Second, 20*time.Millisecond,
-		"the new process does not serve the API it was handed; log:\n%s", logs())
+		"the new process does not serve the API it was handed; log:\n%s", o.logs())
+	return o
+}
 
-	require.NoError(t, ours.SendReady()) // not a message the new process expects now
+// F2 review I4 and M2: this test plays the old process. The new process serves the API
+// as soon as it has the listeners; on an error of its own it exits non-zero and leaves
+// the pidfile naming the old process.
+func TestHandoverChildErrorKeepsThePidfile(t *testing.T) {
+	o := playOld(t)
+	require.NoError(t, o.ours.SendReady()) // not a message the new process expects now
 	select {
-	case err := <-exited:
+	case err := <-o.exited:
 		var ee *exec.ExitError
-		require.ErrorAs(t, err, &ee, "log:\n%s", logs())
+		require.ErrorAs(t, err, &ee, "log:\n%s", o.logs())
 		assert.NotZero(t, ee.ExitCode())
 	case <-time.After(5 * time.Second):
-		t.Fatalf("the new process served on after its own protocol error; log:\n%s", logs())
+		t.Fatalf("the new process served on after its own protocol error; log:\n%s", o.logs())
 	}
-	b, err := os.ReadFile(pidfile)
+	b, err := os.ReadFile(o.pidfile)
 	require.NoError(t, err)
-	assert.Equal(t, self, strings.TrimSpace(string(b)), "the pidfile must still name the old process")
+	assert.Equal(t, o.self, strings.TrimSpace(string(b)), "the pidfile must still name the old process")
+}
+
+// Controller ruling on I4: when the old process is gone, the receipt for a batch cannot
+// be sent, and those players' fds live only in the new process. It adopts the batch
+// and serves on.
+func TestHandoverAdoptsABatchWhoseReceiptCannotBeSent(t *testing.T) {
+	o := playOld(t)
+
+	// one paused session: the player's conn and a backend conn past the login
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	player, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer player.Close()
+	front, err := ln.Accept()
+	require.NoError(t, err)
+	back, err := net.Dial("tcp", o.backend)
+	require.NoError(t, err)
+	hs, login := joinParts("alice")
+	_, err = fmt.Fprintf(back, "PROXY TCP4 1.2.3.4 127.0.0.1 40000 25565\r\n%s%s", hs, login) // as a router sends it
+	require.NoError(t, err)
+	frontF, err := front.(*net.TCPConn).File()
+	require.NoError(t, err)
+	backF, err := back.(*net.TCPConn).File()
+	require.NoError(t, err)
+	_ = front.Close()
+	_ = back.Close()
+
+	// the old process is gone: the receipt write fails (EPIPE) whatever the timing
+	require.NoError(t, syscall.Shutdown(o.raw, syscall.SHUT_RD))
+	require.NoError(t, o.ours.SendSessions([]server.PausedSession{{
+		Facts: server.SessionFacts{ClientAddr: "1.2.3.4:40000", ServerAddress: host, ResolvedHost: host,
+			BackendHostPort: o.backend, PlayerName: "alice", Began: time.Now()},
+		Front: frontF, Back: backF,
+	}}))
+	_ = frontF.Close()
+	_ = backF.Close()
+	_ = o.ours.Close()
+
+	echoes(t, player, []byte("still here after the old process died"))
+	require.Eventually(t, func() bool {
+		b, _ := os.ReadFile(o.pidfile)
+		return strings.TrimSpace(string(b)) == strconv.Itoa(o.cmd.Process.Pid)
+	}, 5*time.Second, 20*time.Millisecond, "the new process did not take the pidfile; log:\n%s", o.logs())
+	select {
+	case err := <-o.exited:
+		t.Fatalf("the new process exited: %v; log:\n%s", err, o.logs())
+	default:
+	}
 }
 
 // F2 review M10: the old process dies in the tail of a handover, under the real
