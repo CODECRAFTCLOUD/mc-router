@@ -1124,8 +1124,8 @@ func (c *Connector) UseLoadingMOTD(motd string) {
 // wake-ux (uniz fork) kick messages. The per-server wakeMessage annotation
 // overrides the wake one; the deny message is fixed.
 const (
-	defaultWakeMessage = "🚀 กำลังเปิดเซิร์ฟให้คุณ — join อีกครั้งในอีกสักครู่นะ"
-	wakeDenyMessage    = "คุณไม่มีสิทธิ์ปลุกเซิร์ฟนี้"
+	defaultWakeMessage = "🚀 กำลังเปิดเซิร์ฟ — join อีกครั้งในอีกสักครู่\n🚀 Starting up — join again in a moment"
+	wakeDenyMessage    = "คุณไม่มีสิทธิ์ปลุกเซิร์ฟนี้\nYou can't wake this server"
 )
 
 // wakeMessageJSON wraps the wake message (or the default) as a chat component.
