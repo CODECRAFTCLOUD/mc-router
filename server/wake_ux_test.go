@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net"
 	"testing"
@@ -80,7 +79,7 @@ func TestFindAndConnectBackendWakeKick(t *testing.T) {
 
 		msg, kicked := readLoginDisconnect(tr)
 		require.True(t, kicked, "asleep server should kick the joiner")
-		assert.Contains(t, msg, wakeMessageJSON(""))
+		assert.Contains(t, msg, wakeMessageJSON("", 758))
 		select {
 		case <-woke:
 		case <-time.After(2 * time.Second):
@@ -102,7 +101,7 @@ func TestFindAndConnectBackendWakeKick(t *testing.T) {
 
 		msg, kicked := readLoginDisconnect(tr)
 		require.True(t, kicked, "denied player should be kicked")
-		assert.Contains(t, msg, wakeDenyJSON())
+		assert.Contains(t, msg, kickJSON(kickDeny, 758))
 		select {
 		case <-woke:
 			t.Fatal("waker fired for a denied player (would wake + bill)")
@@ -173,7 +172,7 @@ func TestWakeAllowlistAppliesToAnUnnormalizedHost(t *testing.T) {
 
 			msg, kicked := readLoginDisconnect(tr)
 			require.True(t, kicked, "denied player should be kicked")
-			assert.Contains(t, msg, wakeDenyJSON())
+			assert.Contains(t, msg, kickJSON(kickDeny, 758))
 			select {
 			case <-woke:
 				t.Fatal("waker fired for a player not on the allowlist (would wake + bill)")
@@ -196,13 +195,4 @@ func TestWakeAllowlistAppliesToAnUnnormalizedHost(t *testing.T) {
 			}
 		})
 	}
-}
-
-// The kick texts are two lines, Thai then English (owner, 2026-12-10).
-func TestKickTextsAreTwoLines(t *testing.T) {
-	var wake, deny struct{ Text string }
-	require.NoError(t, json.Unmarshal([]byte(wakeMessageJSON("")), &wake))
-	require.NoError(t, json.Unmarshal([]byte(wakeDenyJSON()), &deny))
-	assert.Equal(t, "🚀 กำลังเปิดเซิร์ฟ — join อีกครั้งในอีกสักครู่\n🚀 Starting up — join again in a moment", wake.Text)
-	assert.Equal(t, "คุณไม่มีสิทธิ์ปลุกเซิร์ฟนี้\nYou can't wake this server", deny.Text)
 }

@@ -712,7 +712,7 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 			if playerInfo != nil {
 				name = playerInfo.Name
 			}
-			if !c.bot.admit(c.ctx, frontendConn, botID, botSrc, name, botSrcOK) {
+			if !c.bot.admit(c.ctx, frontendConn, botID, botSrc, name, botSrcOK, clientProtocol) {
 				return
 			}
 		}
@@ -735,7 +735,7 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 			// Look up by the normalized host routing resolved, not the raw handshake
 			// address (case, trailing dot, Forge suffix would miss the allowlist).
 			if !c.playerAllowedToWake(resolvedHost, playerInfo) {
-				_ = mcproto.WriteLoginDisconnect(frontendConn, wakeDenyJSON())
+				_ = mcproto.WriteLoginDisconnect(frontendConn, kickJSON(kickDeny, clientProtocol))
 				return
 			}
 			// The down-scaler is nil whenever --auto-scale-down is off (our prod
@@ -757,7 +757,7 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 				defer c.wakingServers.Decrement(serverAddress)
 				_, _ = waker(c.ctx)
 			}()
-			_ = mcproto.WriteLoginDisconnect(frontendConn, wakeMessageJSON(c.routes.GetWakeMessage(resolvedHost)))
+			_ = mcproto.WriteLoginDisconnect(frontendConn, wakeMessageJSON(c.routes.GetWakeMessage(resolvedHost), clientProtocol))
 			return
 		}
 
@@ -1134,25 +1134,13 @@ func (c *Connector) UseLoadingMOTD(motd string) {
 	c.loadingMOTD = motd
 }
 
-// wake-ux (uniz fork) kick messages. The per-server wakeMessage annotation
-// overrides the wake one; the deny message is fixed.
-const (
-	defaultWakeMessage = "🚀 กำลังเปิดเซิร์ฟ — join อีกครั้งในอีกสักครู่\n🚀 Starting up — join again in a moment"
-	wakeDenyMessage    = "คุณไม่มีสิทธิ์ปลุกเซิร์ฟนี้\nYou can't wake this server"
-)
-
-// wakeMessageJSON wraps the wake message (or the default) as a chat component.
-func wakeMessageJSON(msg string) string {
+// wakeMessageJSON is the wake kick (uniz fork): the per-server wakeMessage
+// annotation goes out exactly as stored, else the styled uniz kick (style.go).
+func wakeMessageJSON(msg string, protocol int) string {
 	if msg == "" {
-		msg = defaultWakeMessage
+		return kickJSON(kickWake, protocol)
 	}
 	b, _ := json.Marshal(map[string]string{"text": msg})
-	return string(b)
-}
-
-// wakeDenyJSON is the fixed "not allowed to wake" chat component.
-func wakeDenyJSON() string {
-	b, _ := json.Marshal(map[string]string{"text": wakeDenyMessage})
 	return string(b)
 }
 

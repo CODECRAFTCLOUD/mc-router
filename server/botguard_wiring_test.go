@@ -201,11 +201,10 @@ func reply(conn net.Conn) string {
 		return ""
 	}
 	s, _ := mcproto.ReadString(r)
-	var chat struct{ Text string }
-	if json.Unmarshal([]byte(s), &chat) != nil {
-		return s
+	if text, err := plainChat(s); err == nil {
+		return text
 	}
-	return chat.Text
+	return s
 }
 
 // join is one attempt from src; it returns what the client was told.
@@ -222,8 +221,8 @@ func (l *botLab) attempts(kind string) float64 {
 
 func assertAttackKick(t *testing.T, got string) {
 	t.Helper()
-	assert.Contains(t, got, "เซิร์ฟเวอร์นี้กำลังถูกโจมตีด้วยบอท — รอ 5 วินาทีแล้วกด Join ใหม่ได้เลย")
-	assert.Contains(t, got, "This server is under a bot attack — wait 5 seconds, then join again.")
+	assert.Contains(t, got, "⚔ เซิร์ฟนี้กำลังถูกโจมตีด้วยบอท\nรอ 5 วินาทีแล้วกด Join ใหม่ได้เลย")
+	assert.Contains(t, got, "Under a bot attack — wait 5 seconds, then join again")
 }
 
 func TestBotJoinUnknownKickedThenAdmittedAfter5s(t *testing.T) {
@@ -339,7 +338,7 @@ func TestBotJoinUntrustedPublicPeerIsChallenged(t *testing.T) {
 	src, ok := l.c.botSource(conn, &net.TCPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 40000})
 	assert.Equal(t, "203.0.113.9", src, "keyed by the peer's own address")
 	assert.False(t, ok, "never known-good")
-	assert.False(t, l.c.bot.admit(t.Context(), conn, botID, src, "steve", ok), "kicked")
+	assert.False(t, l.c.bot.admit(t.Context(), conn, botID, src, "steve", ok, 758), "kicked")
 	assert.Equal(t, 1.0, l.challenges("kicked"))
 }
 
@@ -418,7 +417,7 @@ func TestBotJoinAsleepServerUnderAttack(t *testing.T) {
 	assertNotWoken(t, l)
 
 	l.clk.advance(2 * time.Minute)
-	assert.Contains(t, l.join(t, botSrc, intentJoin), defaultWakeMessage)
+	assert.Contains(t, l.join(t, botSrc, intentJoin), "➜ กำลังเปิดเซิร์ฟ")
 	select {
 	case <-l.woke:
 	case <-time.After(2 * time.Second):
@@ -480,7 +479,7 @@ func TestBotJoinStoreDownAdmitsAndWakes(t *testing.T) {
 		l.mr.Close()
 
 		got := l.join(t, botSrc, intentJoin)
-		assert.Contains(t, got, defaultWakeMessage)
+		assert.Contains(t, got, "➜ กำลังเปิดเซิร์ฟ")
 		select {
 		case <-l.woke:
 		case <-time.After(2 * time.Second):

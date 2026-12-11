@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"net"
 	"net/netip"
 	"time"
@@ -12,18 +11,8 @@ import (
 	"github.com/pires/go-proxyproto"
 )
 
-// botAttackMessage is the kick for an unknown join to a server under a bot-join
-// attack (owner, 2026-12-09).
-const botAttackMessage = "⚠ เซิร์ฟเวอร์นี้กำลังถูกโจมตีด้วยบอท — รอ 5 วินาทีแล้วกด Join ใหม่ได้เลย\n" +
-	"⚠ This server is under a bot attack — wait 5 seconds, then join again."
-
 // knownGoodSession is how long a session must stay open to mint its source.
 const knownGoodSession = 10 * time.Minute
-
-var botAttackJSON = func() string {
-	b, _ := json.Marshal(map[string]string{"text": botAttackMessage})
-	return string(b)
-}()
 
 // botJoin is the bot-join protection wired into the connector (uniz fork).
 type botJoin struct {
@@ -79,10 +68,11 @@ func trustedProxyHeader(h *proxyproto.Header) bool {
 
 // admit counts one join attempt and, while the server is under attack and the
 // Java mitigation is on, runs the rejoin challenge for an unknown source; name
-// is the Login Start name ("" for transfer intent), which the wait is kept per.
+// is the Login Start name ("" for transfer intent), which the wait is kept per;
+// protocol picks the form of the kick (kickBot, style.go).
 // It returns false after kicking. Any store error lets the attempt through.
 // Each challenged attempt is counted in bot_challenge_total by its result.
-func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src, name string, srcOK bool) bool {
+func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src, name string, srcOK bool, protocol int) bool {
 	var known bool
 	var err error
 	if srcOK {
@@ -106,7 +96,7 @@ func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src, name 
 	if result != "kicked" {
 		return true
 	}
-	_ = mcproto.WriteLoginDisconnect(conn, botAttackJSON)
+	_ = mcproto.WriteLoginDisconnect(conn, kickJSON(kickBot, protocol))
 	return false
 }
 
