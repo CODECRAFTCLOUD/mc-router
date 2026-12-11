@@ -1135,7 +1135,7 @@ Every flag can also be set by its `NETHERNET_<NAME>` environment variable (the p
   - `recovered`: a later answer named the pod and its session was registered.
   - `exhausted`: the join ended in a 502: the forwards ran out, the join's time ran out, or a retry forward failed, was refused (non-2xx) or got an answer that does not parse. A client that hung up is never counted.
 - `nethernet_identity_refusals_total{reason}` (counter): joins refused (403) by the identity check, on a wake or under a bot attack; a stage-1 shadow check refuses no one and is not counted. Every refusal is counted. The matching info line (`join refused before wake` / `join refused under a bot attack`, with the same `reason`) is sampled: at most one a second per pod, with `suppressed` saying how many it held back.
-  - `missing`: no single `a=identity`, no `a=fingerprint`, or an `a=identity` envelope or assertion that does not parse.
+  - `missing`: no single `a=identity`, no `a=fingerprint` or one that does not parse, or an `a=identity` envelope or assertion that does not parse.
   - `malformed`: the token or the fingerprints JWS does not parse before any signature is checked (not three segments, a fingerprints JWS that is not detached, a header or signature segment that does not decode).
   - `no_keys`: no Microsoft signing keys are loaded, so real players are refused too (wake path only; under a bot attack the join is let through). `verify_keys_loaded` alerts on the same state.
   - `token_alg`: the token's `alg` is not one of `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, does not fit its key (an RSA key takes `RS*`/`PS*`, an EC key only its curve's `ES*`), or the header has `crit`.
