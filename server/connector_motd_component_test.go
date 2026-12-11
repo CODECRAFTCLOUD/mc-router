@@ -16,20 +16,32 @@ import (
 	v1 "k8s.io/api/core/v1"
 )
 
-const testComponent = `{"text":"","extra":[{"text":"x","color":"#c96442"}]}`
+// testComponent and testLoadingComponent are genuine pairs of the plain
+// "§aold" / "§eload" annotations: their texts equal the plain texts without § codes.
+const (
+	testComponent        = `{"text":"","extra":[{"text":"old","color":"#c96442"}]}`
+	testLoadingComponent = `{"text":"","extra":[{"text":"lo"},{"text":"ad","bold":true}]}`
+)
 
 // statusDescription drives one status ping at the given protocol against an
-// asleep route whose plain MOTDs are asleep/loading and whose components are set
-// by setComponents; loading marks a wake in progress. It returns the description.
+// asleep route whose plain MOTDs are asleep/loading and whose components are
+// asleepComponent/loadingComponent; wakeInProgress marks a wake in progress.
 func statusDescription(t *testing.T, protocol int32, asleep, loading string, wakeInProgress bool, asleepComponent, loadingComponent string) map[string]any {
 	t.Helper()
 	routes := NewRoutes(t.Context())
-	downScaler := NewDownScaler(false, 5*time.Second)
-	routes.WithDownScaler(downScaler)
 	routes.CreateMapping("mc.example.com", "127.0.0.1:0", TestingScalingTarget("127.0.0.1:0"), noopWaker, nil, asleep, loading)
 	routes.SetMOTDComponents("mc.example.com", asleepComponent, loadingComponent)
+	return statusDescriptionOn(t, routes, protocol, wakeInProgress, "")
+}
 
+// statusDescriptionOn is statusDescription against routes already set up, with
+// globalAsleep as the router-level --auto-scale-asleep-motd.
+func statusDescriptionOn(t *testing.T, routes IRoutes, protocol int32, wakeInProgress bool, globalAsleep string) map[string]any {
+	t.Helper()
+	downScaler := NewDownScaler(false, 5*time.Second)
+	routes.WithDownScaler(downScaler)
 	c := NewConnector(t.Context(), routes, downScaler, discardMetricsBuilder{}.BuildConnectorMetrics(), false, false, nil, false)
+	c.UseAsleepMOTD(globalAsleep)
 	if wakeInProgress {
 		c.wakingServers.Increment("mc.example.com")
 	}
@@ -67,8 +79,13 @@ func statusDescription(t *testing.T, protocol int32, asleep, loading string, wak
 
 func parsedComponent(t *testing.T) map[string]any {
 	t.Helper()
+	return parsed(t, testComponent)
+}
+
+func parsed(t *testing.T, component string) map[string]any {
+	t.Helper()
 	var m map[string]any
-	require.NoError(t, json.Unmarshal([]byte(testComponent), &m))
+	require.NoError(t, json.Unmarshal([]byte(component), &m))
 	return m
 }
 
@@ -78,8 +95,8 @@ func TestStatusUsesComponentForModernClient(t *testing.T) {
 		assert.Equal(t, parsedComponent(t), got)
 	})
 	t.Run("loading", func(t *testing.T) {
-		got := statusDescription(t, 767, "§aold", "§eload", true, "", testComponent)
-		assert.Equal(t, parsedComponent(t), got)
+		got := statusDescription(t, 767, "§aold", "§eload", true, "", testLoadingComponent)
+		assert.Equal(t, parsed(t, testLoadingComponent), got)
 	})
 	t.Run("loading without its own text falls back to the asleep pair", func(t *testing.T) {
 		got := statusDescription(t, 767, "§aold", "", true, testComponent, "")
@@ -93,7 +110,7 @@ func TestStatusUsesLegacyForOldClient(t *testing.T) {
 		assert.Equal(t, map[string]any{"text": "§aold"}, got)
 	})
 	t.Run("loading", func(t *testing.T) {
-		got := statusDescription(t, 340, "§aold", "§eload", true, "", testComponent)
+		got := statusDescription(t, 340, "§aold", "§eload", true, "", testLoadingComponent)
 		assert.Equal(t, map[string]any{"text": "§eload"}, got)
 	})
 	t.Run("734 is still legacy", func(t *testing.T) {
@@ -112,8 +129,15 @@ func TestStatusWithoutComponentUnchanged(t *testing.T) {
 		assert.Equal(t, map[string]any{"text": "§eload"}, got)
 	})
 	t.Run("a component without its plain text is ignored", func(t *testing.T) {
-		got := statusDescription(t, 767, "§aold", "", true, "", testComponent)
+		got := statusDescription(t, 767, "§aold", "", true, "", testLoadingComponent)
 		assert.Equal(t, map[string]any{"text": "§aold"}, got)
+	})
+	t.Run("the global asleep MOTD never carries a route's component", func(t *testing.T) {
+		routes := NewRoutes(t.Context())
+		routes.CreateMapping("mc.example.com", "127.0.0.1:0", TestingScalingTarget("127.0.0.1:0"), noopWaker, nil, "", "")
+		routes.SetMOTDComponents("mc.example.com", testComponent, "")
+		got := statusDescriptionOn(t, routes, 767, false, "join to wake me")
+		assert.Equal(t, map[string]any{"text": "join to wake me"}, got)
 	})
 }
 
@@ -136,14 +160,39 @@ func componentService(t *testing.T, asleepComponent, loadingComponent string) *v
 func TestK8s_motdComponentAnnotations(t *testing.T) {
 	routes := NewRoutes(t.Context())
 	w := &K8sWatcher{routesHandler: routes}
-	w.handleAdd(componentService(t, testComponent, `{"text":"L"}`))
+	w.handleAdd(componentService(t, testComponent, testLoadingComponent))
 	assert.Equal(t, testComponent, routes.GetAsleepMOTDComponent("mc.example.com"))
-	assert.Equal(t, `{"text":"L"}`, routes.GetLoadingMOTDComponent("mc.example.com"))
+	assert.Equal(t, testLoadingComponent, routes.GetLoadingMOTDComponent("mc.example.com"))
 
 	// Moving to a customer text empties the component (the API writes "").
-	w.handleUpdate(componentService(t, testComponent, `{"text":"L"}`), componentService(t, "", ""))
+	w.handleUpdate(componentService(t, testComponent, testLoadingComponent), componentService(t, "", ""))
 	assert.Equal(t, "", routes.GetAsleepMOTDComponent("mc.example.com"))
 	assert.Equal(t, "", routes.GetLoadingMOTDComponent("mc.example.com"))
+}
+
+// Every live Service gets its components through a patch, which arrives as an
+// update, not an add.
+func TestK8s_updateAddsMotdComponent(t *testing.T) {
+	routes := NewRoutes(t.Context())
+	w := &K8sWatcher{routesHandler: routes}
+	w.handleAdd(componentService(t, "", ""))
+	w.handleUpdate(componentService(t, "", ""), componentService(t, testComponent, testLoadingComponent))
+	assert.Equal(t, testComponent, routes.GetAsleepMOTDComponent("mc.example.com"))
+	assert.Equal(t, testLoadingComponent, routes.GetLoadingMOTDComponent("mc.example.com"))
+	assert.Equal(t, parsedComponent(t), statusDescriptionOn(t, routes, 767, false, ""))
+}
+
+// A component left beside a different plain text (an API without the component
+// writer patched only the plain key) is stale: the plain text wins.
+func TestK8s_staleMotdComponentIgnored(t *testing.T) {
+	routes := NewRoutes(t.Context())
+	w := &K8sWatcher{routesHandler: routes}
+	svc := componentService(t, testComponent, testLoadingComponent)
+	svc.Annotations[AnnotationAutoScaleAsleepMOTD] = "§dmy own server"
+	w.handleAdd(svc)
+	assert.Equal(t, "", routes.GetAsleepMOTDComponent("mc.example.com"))
+	assert.Equal(t, testLoadingComponent, routes.GetLoadingMOTDComponent("mc.example.com"), "the genuine loading pair is kept")
+	assert.Equal(t, map[string]any{"text": "§dmy own server"}, statusDescriptionOn(t, routes, 767, false, ""))
 }
 
 func TestInvalidComponentFallsBack(t *testing.T) {

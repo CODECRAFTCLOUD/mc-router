@@ -405,8 +405,8 @@ func (w *K8sWatcher) buildDetails(service *core.Service, externalServiceName str
 		autoScaleDown:        w.buildScaleFunction(service, 1, 0),
 		autoScaleAsleepMOTD:  autoScaleAsleepMOTD,
 		autoScaleLoadingMOTD: autoScaleLoadingMOTD,
-		asleepMOTDComponent:  motdComponent(service, AnnotationAutoScaleAsleepMOTDComponent),
-		loadingMOTDComponent: motdComponent(service, AnnotationAutoScaleLoadingMOTDComponent),
+		asleepMOTDComponent:  motdComponent(service, AnnotationAutoScaleAsleepMOTDComponent, autoScaleAsleepMOTD),
+		loadingMOTDComponent: motdComponent(service, AnnotationAutoScaleLoadingMOTDComponent, autoScaleLoadingMOTD),
 		wakeMessage:          wakeMessage,
 		wakeAllowlist:        wakeAllowlist,
 		knownGoodMint:        service.Annotations[AnnotationKnownGoodMint] == "true",
@@ -415,8 +415,11 @@ func (w *K8sWatcher) buildDetails(service *core.Service, externalServiceName str
 }
 
 // motdComponent returns the component annotation when it is a JSON object, the
-// only form a status description takes; anything else is treated as absent.
-func motdComponent(service *core.Service, annotation string) string {
+// only form a status description takes, whose text is the plain MOTD without
+// its § codes. Anything else is treated as absent: a component beside a
+// different plain text is stale (an API without the component writer patched
+// only the plain key) and the plain text, maybe a customer's, wins.
+func motdComponent(service *core.Service, annotation string, plain string) string {
 	v := service.Annotations[annotation]
 	if v == "" {
 		return ""
@@ -425,6 +428,11 @@ func motdComponent(service *core.Service, annotation string) string {
 	if err := json.Unmarshal([]byte(v), &obj); err != nil {
 		logrus.WithError(err).WithField("service", service.Name).WithField("annotation", annotation).
 			Warn("Invalid MOTD component annotation, serving the plain MOTD")
+		return ""
+	}
+	if text, _ := plainChat(v); text != stripCodes(plain) {
+		logrus.WithField("service", service.Name).WithField("annotation", annotation).
+			Debug("MOTD component does not match the plain MOTD, serving the plain MOTD")
 		return ""
 	}
 	return v

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"unicode"
 )
 
@@ -21,7 +22,12 @@ type span struct {
 	bold  bool
 }
 
-type kick []span
+// kick is a uniz kick rendered once in both forms.
+type kick struct{ rich, legacy string }
+
+func newKick(spans ...span) kick {
+	return kick{rich: renderKick(spans, true), legacy: renderKick(spans, false)}
+}
 
 // component is a JSON text component.
 type component struct {
@@ -35,12 +41,12 @@ var newline = span{text: "\n"}
 
 // withBanner prefixes lines with the uniz banner and an empty line.
 func withBanner(lines ...span) kick {
-	return append(kick{
+	return newKick(append([]span{
 		{text: "━━━━━ ", color: "dark_gray"},
 		{text: "✦ uniz.host ✦", color: "gold", grad: [2]string{"#c96442", "#f0b45a"}, bold: true},
 		{text: " ━━━━━", color: "dark_gray"},
 		{text: "\n\n"},
-	}, lines...)
+	}, lines...)...)
 }
 
 var (
@@ -60,11 +66,20 @@ var (
 	)
 )
 
-// kickJSON renders k as a login-disconnect chat component for protocol.
+// kickJSON is k as a login-disconnect chat component for protocol.
 func kickJSON(k kick, protocol int) string {
+	if protocol >= minHexColorProtocol {
+		return k.rich
+	}
+	return k.legacy
+}
+
+// renderKick renders spans as a chat component, rich with hex gradients or
+// legacy with each gradient in its fixed named colour.
+func renderKick(spans []span, rich bool) string {
 	root := component{}
-	for _, s := range k {
-		if s.grad[0] != "" && protocol >= minHexColorProtocol {
+	for _, s := range spans {
+		if s.grad[0] != "" && rich {
 			root.Extra = append(root.Extra, gradient(s.text, s.grad[0], s.grad[1], s.bold)...)
 		} else {
 			root.Extra = append(root.Extra, component{Text: s.text, Color: s.color, Bold: s.bold})
@@ -104,4 +119,42 @@ func gradient(text, from, to string, bold bool) []component {
 func rgb(hex string) [3]int {
 	v, _ := strconv.ParseUint(hex[1:], 16, 32)
 	return [3]int{int(v >> 16 & 0xff), int(v >> 8 & 0xff), int(v & 0xff)}
+}
+
+// plainChat concatenates the texts of a chat component and its extras.
+func plainChat(js string) (string, error) {
+	var root any
+	if err := json.Unmarshal([]byte(js), &root); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	var walk func(c any)
+	walk = func(c any) {
+		m, _ := c.(map[string]any)
+		text, _ := m["text"].(string)
+		b.WriteString(text)
+		extra, _ := m["extra"].([]any)
+		for _, e := range extra {
+			walk(e)
+		}
+	}
+	walk(root)
+	return b.String(), nil
+}
+
+// stripCodes removes legacy § formatting codes (§ and the rune after it).
+func stripCodes(s string) string {
+	var b strings.Builder
+	skip := false
+	for _, r := range s {
+		switch {
+		case skip:
+			skip = false
+		case r == '§':
+			skip = true
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }

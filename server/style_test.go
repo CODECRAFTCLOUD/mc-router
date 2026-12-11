@@ -54,27 +54,6 @@ func chatPlainText(t *testing.T, js string) string {
 	return text
 }
 
-// plainChat concatenates the texts of a chat component and its extras.
-func plainChat(js string) (string, error) {
-	var root any
-	if err := json.Unmarshal([]byte(js), &root); err != nil {
-		return "", err
-	}
-	var b strings.Builder
-	var walk func(c any)
-	walk = func(c any) {
-		m, _ := c.(map[string]any)
-		text, _ := m["text"].(string)
-		b.WriteString(text)
-		extra, _ := m["extra"].([]any)
-		for _, e := range extra {
-			walk(e)
-		}
-	}
-	walk(root)
-	return b.String(), nil
-}
-
 // findRun returns the contiguous leaves whose texts concatenate to text.
 func findRun(t *testing.T, leaves []leaf, text string) []leaf {
 	t.Helper()
@@ -196,6 +175,15 @@ func TestCustomWakeMessageUntouched(t *testing.T) {
 	assert.Equal(t, `{"text":"§dhi"}`, wakeMessageJSON("§dhi", 340))
 	assert.Equal(t, kickJSON(kickWake, 767), wakeMessageJSON("", 767), "no custom message: the styled wake kick")
 	assert.Equal(t, kickJSON(kickWake, 340), wakeMessageJSON("", 340))
+}
+
+// The uniz kicks are rendered once, not on every bot-kicked attempt.
+func TestKickJSONIsPrebuilt(t *testing.T) {
+	for _, k := range []kick{kickWake, kickDeny, kickBot} {
+		for _, protocol := range []int{767, 340} {
+			assert.Zero(t, testing.AllocsPerRun(10, func() { _ = kickJSON(k, protocol) }))
+		}
+	}
 }
 
 func TestGradientKeepsThaiMarks(t *testing.T) {
