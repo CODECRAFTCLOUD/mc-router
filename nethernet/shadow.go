@@ -148,9 +148,7 @@ func (j *join) verifyUnderAttack(ctx context.Context, offer []byte, id string) b
 		j.unverified = true // counted by answer once the join is really let through
 		return true
 	case err != nil:
-		reason := refusalReason(err)
-		s.o.Metrics.identityRefused(reason)
-		logrus.WithError(err).WithFields(logrus.Fields{"serverId": id, "reason": reason}).Info("nethernet: join refused under a bot attack")
+		s.identityRefused(err, id, "nethernet: join refused under a bot attack")
 		j.reply(http.StatusForbidden, nil, nil, "bot_forbidden")
 		return false
 	}

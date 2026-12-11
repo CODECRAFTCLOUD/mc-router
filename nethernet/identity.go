@@ -38,13 +38,15 @@ var errIdentity = errors.New("identity rejected")
 
 // The reason label of nethernet_identity_refusals_total, one per refusal.
 const (
-	refusalMissing  = "missing"   // no usable a=identity, a=fingerprint or assertion
-	refusalTokenAlg = "token_alg" // the token's alg is not allowed or does not fit its key
-	refusalTokenSig = "token_sig" // the token's signature does not verify (or its key is unknown or unloaded)
-	refusalClaims   = "claims"    // iss, aud, exp, xid or xname
-	refusalCPK      = "cpk"       // the cpk claim is not a P-256, P-384 or P-521 key
-	refusalFPAlg    = "fp_alg"    // the fingerprints' alg is not the ES* of the cpk's curve
-	refusalFPSig    = "fp_sig"    // the fingerprints' JWS does not verify for this offer
+	refusalMissing   = "missing"   // no usable a=identity, a=fingerprint or assertion
+	refusalMalformed = "malformed" // the token or the fingerprints JWS does not parse
+	refusalNoKeys    = "no_keys"   // no Microsoft signing keys loaded: real players are refused too
+	refusalTokenAlg  = "token_alg" // the token's alg is not allowed, does not fit its key, or it has crit
+	refusalTokenSig  = "token_sig" // the token's signature does not verify, or its key is unknown
+	refusalClaims    = "claims"    // iss, aud, exp, xid or xname
+	refusalCPK       = "cpk"       // the cpk claim is not a P-256, P-384 or P-521 key
+	refusalFPAlg     = "fp_alg"    // the fingerprints' alg is not the ES* of the cpk's curve, or it has crit
+	refusalFPSig     = "fp_sig"    // the fingerprints' JWS does not verify for this offer
 )
 
 // identityRefusal is every Verify error: it matches errIdentity and carries
@@ -67,7 +69,7 @@ func refusalReason(err error) string {
 // ErrNoSigningKeys is Verify's error while no Microsoft signing keys are
 // loaded: the router cannot tell a real player from a forged one. It still
 // matches errIdentity, so callers that refuse on any error keep refusing.
-var ErrNoSigningKeys = identityErr(refusalTokenSig, "no Minecraft signing keys loaded")
+var ErrNoSigningKeys = identityErr(refusalNoKeys, "no Minecraft signing keys loaded")
 
 // jwsHashes are the only JWS algs Verify reads (RFC 7518 §3.1), with their
 // hash. none and HS* are absent on purpose: an HMAC "keyed" with a public key
@@ -241,18 +243,21 @@ func (v *IdentityVerifier) verifyToken(ctx context.Context, token string) (token
 	var claims tokenClaims
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return claims, identityErr(refusalTokenAlg, "token is not a JWS")
+		return claims, identityErr(refusalMalformed, "token is not a JWS")
 	}
 	var h jwsHeader
-	if decodeJSONSegment(parts[0], &h) != nil || len(h.Crit) > 0 {
-		return claims, identityErr(refusalTokenAlg, "token header is malformed")
+	if decodeJSONSegment(parts[0], &h) != nil {
+		return claims, identityErr(refusalMalformed, "token header is malformed")
+	}
+	if len(h.Crit) > 0 {
+		return claims, identityErr(refusalTokenAlg, "token header has crit")
 	}
 	if _, ok := jwsHashes[h.Alg]; !ok { // refused before any JWKS fetch
 		return claims, identityErr(refusalTokenAlg, "token alg is not allowed")
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return claims, identityErr(refusalTokenSig, "token signature is not base64url")
+		return claims, identityErr(refusalMalformed, "token signature is not base64url")
 	}
 	key, err := v.key(ctx, h.Kid)
 	if err != nil {
@@ -265,7 +270,7 @@ func (v *IdentityVerifier) verifyToken(ctx context.Context, token string) (token
 		return claims, identityErr(refusalTokenSig, "token signature does not verify")
 	}
 	if decodeJSONSegment(parts[1], &claims) != nil {
-		return claims, identityErr(refusalClaims, "token claims are malformed")
+		return claims, identityErr(refusalMalformed, "token claims are malformed")
 	}
 	if claims.Iss != identityIssuer {
 		return claims, identityErr(refusalClaims, "token issuer")
@@ -334,15 +339,18 @@ func canonicalFingerprints(fps []sdpFingerprint) ([]byte, error) {
 func verifyFingerprints(jws string, fps []sdpFingerprint, cpk *ecdsa.PublicKey) error {
 	parts := strings.Split(jws, ".")
 	if len(parts) != 3 || parts[1] != "" {
-		return identityErr(refusalFPSig, "fingerprints must be a detached JWS")
+		return identityErr(refusalMalformed, "fingerprints must be a detached JWS")
 	}
 	var h jwsHeader
-	if decodeJSONSegment(parts[0], &h) != nil || len(h.Crit) > 0 || !algFits(h.Alg, cpk) {
-		return identityErr(refusalFPAlg, "fingerprints alg must be "+curveAlg(cpk)+" for this cpk")
+	if decodeJSONSegment(parts[0], &h) != nil {
+		return identityErr(refusalMalformed, "fingerprints header is malformed")
+	}
+	if len(h.Crit) > 0 || !algFits(h.Alg, cpk) {
+		return identityErr(refusalFPAlg, "fingerprints need alg "+curveAlg(cpk)+" and no crit")
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return identityErr(refusalFPSig, "fingerprints signature is not base64url")
+		return identityErr(refusalMalformed, "fingerprints signature is not base64url")
 	}
 	payload, err := canonicalFingerprints(fps)
 	if err != nil {

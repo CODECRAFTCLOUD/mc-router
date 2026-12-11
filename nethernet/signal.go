@@ -145,6 +145,34 @@ type SignalServer struct {
 	// fallback. Kept within the route count by rememberCard.
 	lastCardsMu sync.Mutex
 	lastCards   map[string]cardVersion
+	// The identity-refusal line: at most one per refusalLogEvery, carrying how
+	// many it held back (identityRefused).
+	refusalMu         sync.Mutex
+	refusalLastLog    time.Time
+	refusalSuppressed int
+}
+
+// refusalLogEvery samples the identity-refusal line as the limiter samples its
+// own (globalLogEvery), so a flood of forged joins cannot make the log the
+// bottleneck. The refusal counter stays exact.
+const refusalLogEvery = time.Second
+
+// identityRefused counts a Verify refusal by reason and logs msg at info, at
+// most once per refusalLogEvery on this server, with the lines held back.
+func (s *SignalServer) identityRefused(err error, serverID, msg string) {
+	reason := refusalReason(err)
+	s.o.Metrics.identityRefused(reason)
+	now := s.now()
+	s.refusalMu.Lock()
+	if now.Sub(s.refusalLastLog) < refusalLogEvery {
+		s.refusalSuppressed++
+		s.refusalMu.Unlock()
+		return
+	}
+	suppressed := s.refusalSuppressed
+	s.refusalSuppressed, s.refusalLastLog = 0, now
+	s.refusalMu.Unlock()
+	logrus.WithError(err).WithFields(logrus.Fields{"serverId": serverID, "reason": reason, "suppressed": suppressed}).Info(msg)
 }
 
 // cardVersion is the protocol and version pair an asleep card carries.
@@ -553,9 +581,7 @@ func (j *join) wake(ctx context.Context, req *http.Request, offer []byte, b Back
 	// the hold's clock, and the hold is checked again after it.
 	who, err := s.o.Identity.Verify(hold, string(offer))
 	if err != nil {
-		reason := refusalReason(err)
-		s.o.Metrics.identityRefused(reason)
-		logrus.WithError(err).WithFields(logrus.Fields{"serverId": b.ServerID, "reason": reason}).Info("nethernet: join refused before wake")
+		s.identityRefused(err, b.ServerID, "nethernet: join refused before wake")
 		return refuse(http.StatusForbidden, "identity_rejected")
 	}
 	if ctx.Err() != nil {
