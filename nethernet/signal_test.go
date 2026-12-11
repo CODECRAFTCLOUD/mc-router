@@ -60,6 +60,7 @@ type sigBackend struct {
 	host   string
 	offer  string
 	uri    string // the request-target as received, still escaped
+	card   string // when set, the GET body in place of the default card
 	answer func(n int32) string
 	status func(n int32) int // when set, the POST status for answer n
 }
@@ -71,11 +72,14 @@ func startSigBackend(t *testing.T) *sigBackend {
 		body, _ := io.ReadAll(r.Body)
 		b.mu.Lock()
 		b.host, b.offer, b.uri = r.Host, string(body), r.RequestURI
-		answer, status := b.answer, b.status
+		answer, status, card := b.answer, b.status, b.card
 		b.mu.Unlock()
 		if r.Method == http.MethodGet {
+			if card == "" {
+				card = `{"name":"awake card"}`
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"name":"awake card"}`))
+			_, _ = w.Write([]byte(card))
 			return
 		}
 		b.posts.Add(1)
@@ -97,6 +101,8 @@ func startSigBackend(t *testing.T) *sigBackend {
 }
 
 func (b *sigBackend) setAnswer(f func(n int32) string) { b.mu.Lock(); b.answer = f; b.mu.Unlock() }
+
+func (b *sigBackend) setCard(card string) { b.mu.Lock(); b.card = card; b.mu.Unlock() }
 
 func (b *sigBackend) setStatus(f func(n int32) int) { b.mu.Lock(); b.status = f; b.mu.Unlock() }
 
@@ -459,13 +465,62 @@ func TestSignalSynthesizesTheAsleepCard(t *testing.T) {
 	require.NotNil(t, resp)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
-	assert.JSONEq(t, `{"name":"Sleeping \"Survival\" - join to wake","level":"","players":0,"maxPlayers":0,"gameType":"Survival"}`, body)
+	assert.JSONEq(t, `{"name":"Sleeping \"Survival\" - join to wake","version":"1.26.70","level":"","players":0,"maxPlayers":0,"gameType":0}`, body)
 	assert.Equal(t, 0, f.waker.count(), "the card never wakes")
 
 	f.awake()
 	resp, body = sigDo(t, addr, sigReq{method: http.MethodGet})
 	require.NotNil(t, resp)
 	assert.Equal(t, `{"name":"awake card"}`, body, "an awake server's card comes from BDS")
+}
+
+// Mojang's NetherNet Onboarding Guide §4: the card has seven fields, gameType a
+// number. A 26.70+ client sends its own protocol and version in the query.
+func TestAsleepCardHasGuideFields(t *testing.T) {
+	f := newSigFixture(t)
+	f.asleep()
+	addr := f.serve(t, 19132)
+	resp, body := sigDo(t, addr, sigReq{method: http.MethodGet, uri: "/v1/join?version=1.26.70.20&protocol=2235&platform=8&id=abc"})
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	assert.JSONEq(t, `{"name":"Sleeping \"Survival\" - join to wake","protocol":2235,"version":"1.26.70.20","level":"","players":0,"maxPlayers":0,"gameType":0}`, body)
+}
+
+// Without a query, the asleep card carries the protocol and version of the
+// last card this router forwarded from a real BDS.
+func TestAsleepCardFallsBackToLastBDSCard(t *testing.T) {
+	f := newSigFixture(t)
+	f.backend.setCard(`{"dataVersion":7,"name":"awake","protocol":2259,"version":"26.70","level":"w","players":1,"maxPlayers":20,"gameType":0}`)
+	addr := f.serve(t, 19132)
+	resp, _ := sigDo(t, addr, sigReq{method: http.MethodGet, uri: "/v1/join"})
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	f.asleep()
+	resp, body := sigDo(t, addr, sigReq{method: http.MethodGet, uri: "/v1/join"})
+	require.NotNil(t, resp)
+	assert.JSONEq(t, `{"name":"Sleeping \"Survival\" - join to wake","protocol":2259,"version":"26.70","level":"","players":0,"maxPlayers":0,"gameType":0}`, body)
+}
+
+// No query and nothing forwarded yet: the card goes out without protocol and
+// version rather than with invented values. Query values that do not parse
+// (the query is untrusted) count as absent.
+func TestAsleepCardWithoutAnySource(t *testing.T) {
+	f := newSigFixture(t)
+	f.asleep()
+	addr := f.serve(t, 19132)
+	want := `{"name":"Sleeping \"Survival\" - join to wake","level":"","players":0,"maxPlayers":0,"gameType":0}`
+	for _, uri := range []string{
+		"/v1/join",
+		"/v1/join?protocol=-1",
+		"/v1/join?protocol=12x&version=" + strings.Repeat("9", 33),
+		"/v1/join?protocol=99999999999999999999",
+	} {
+		resp, body := sigDo(t, addr, sigReq{method: http.MethodGet, uri: uri})
+		require.NotNil(t, resp, uri)
+		assert.JSONEq(t, want, body, uri)
+	}
 }
 
 func TestSignalHoldsPostWhileWaking(t *testing.T) {

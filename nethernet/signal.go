@@ -139,6 +139,40 @@ type SignalServer struct {
 	// answerRetry is the wait before the offer is forwarded again when the
 	// answer has no candidate at the pod address; tests shorten it.
 	answerRetry time.Duration
+	// lastCard is the protocol and version of the last card forwarded from a
+	// real BDS, the asleep card's fallback when the request carries none.
+	lastCardMu sync.Mutex
+	lastCard   cardVersion
+}
+
+// cardVersion is the protocol and version an asleep card carries; nil or ""
+// leaves the key out.
+type cardVersion struct {
+	Protocol *int   `json:"protocol"`
+	Version  string `json:"version"`
+}
+
+const maxCardVersion = 32 // bytes
+
+func (v cardVersion) valid() cardVersion {
+	if v.Protocol != nil && (*v.Protocol < 0 || *v.Protocol > 1<<31-1) {
+		v.Protocol = nil
+	}
+	if len(v.Version) > maxCardVersion {
+		v.Version = ""
+	}
+	return v
+}
+
+// queryCardVersion reads ?protocol=&version= as 26.70+ clients send them; the
+// query is untrusted, so anything that does not parse counts as absent.
+func queryCardVersion(q url.Values) cardVersion {
+	v := cardVersion{Version: q.Get("version")}
+	if p, err := strconv.ParseInt(q.Get("protocol"), 10, 32); err == nil {
+		n := int(p)
+		v.Protocol = &n
+	}
+	return v.valid()
 }
 
 func NewSignalServer(o SignalOptions) *SignalServer {
@@ -441,16 +475,36 @@ func (j *join) card(ctx context.Context, req *http.Request, b Backend) {
 			j.reply(http.StatusBadGateway, nil, nil, "bad_gateway")
 			return
 		}
+		var bds cardVersion
+		if resp.StatusCode/100 == 2 && json.Unmarshal(body, &bds) == nil {
+			j.s.lastCardMu.Lock()
+			j.s.lastCard = bds.valid()
+			j.s.lastCardMu.Unlock()
+		}
 		j.reply(resp.StatusCode, resp.Header, body, "forwarded")
 		return
 	}
+	v := queryCardVersion(req.URL.Query())
+	j.s.lastCardMu.Lock()
+	last := j.s.lastCard
+	j.s.lastCardMu.Unlock()
+	if v.Protocol == nil {
+		v.Protocol = last.Protocol
+	}
+	if v.Version == "" {
+		v.Version = last.Version
+	}
+	// The seven fields of Mojang's NetherNet Onboarding Guide §4, in its order;
+	// gameType 0 is Survival.
 	card, _ := json.Marshal(struct {
 		Name       string `json:"name"`
+		Protocol   *int   `json:"protocol,omitempty"`
+		Version    string `json:"version,omitempty"`
 		Level      string `json:"level"`
 		Players    int    `json:"players"`
 		MaxPlayers int    `json:"maxPlayers"`
-		GameType   string `json:"gameType"`
-	}{b.AsleepMOTD, "", 0, 0, "Survival"})
+		GameType   int    `json:"gameType"`
+	}{b.AsleepMOTD, v.Protocol, v.Version, "", 0, 0, 0})
 	j.reply(http.StatusOK, http.Header{"Content-Type": {"application/json"}}, card, "asleep_card")
 }
 
