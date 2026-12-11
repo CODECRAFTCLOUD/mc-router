@@ -534,7 +534,9 @@ func (j *join) wake(ctx context.Context, req *http.Request, offer []byte, b Back
 	// the hold's clock, and the hold is checked again after it.
 	who, err := s.o.Identity.Verify(hold, string(offer))
 	if err != nil {
-		logrus.WithError(err).WithField("serverId", b.ServerID).Debug("nethernet: join refused before wake")
+		reason := refusalReason(err)
+		s.o.Metrics.identityRefused(reason)
+		logrus.WithError(err).WithFields(logrus.Fields{"serverId": b.ServerID, "reason": reason}).Info("nethernet: join refused before wake")
 		return refuse(http.StatusForbidden, "identity_rejected")
 	}
 	if ctx.Err() != nil {

@@ -1130,6 +1130,14 @@ Every flag can also be set by its `NETHERNET_<NAME>` environment variable (the p
 - `nethernet_answer_retries_total{outcome}` (counter): joins whose answer had no candidate at the pod address and whose offer was forwarded again, each time under a fresh random NetworkID (BDS closes a connection by the ID of an attempt that times out).
   - `recovered`: a later answer named the pod and its session was registered.
   - `exhausted`: the join ended in a 502: the forwards ran out, the join's time ran out, or a retry forward failed, was refused (non-2xx) or got an answer that does not parse. A client that hung up is never counted.
+- `nethernet_identity_refusals_total{reason}` (counter): joins refused (403) by the identity check, on a wake or under a bot attack; a stage-1 shadow check refuses no one and is not counted. Each refusal is also logged at info with the same `reason`.
+  - `missing`: no single `a=identity`, no `a=fingerprint`, or an assertion that does not parse.
+  - `token_alg`: the token's `alg` is not one of `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, or does not fit its key (an RSA key takes `RS*`/`PS*`, an EC key only its curve's `ES*`).
+  - `token_sig`: the token's signature does not verify, its key is unknown, or no signing keys are loaded.
+  - `claims`: wrong `iss` or `aud`, expired, or no `xid`/`xname`.
+  - `cpk`: the `cpk` claim is not a P-256, P-384 or P-521 key.
+  - `fp_alg`: the fingerprints' `alg` is not the `ES*` of the cpk's curve (P-256 `ES256`, P-384 `ES384`, P-521 `ES512`).
+  - `fp_sig`: the fingerprints' JWS is not detached or does not verify for this offer's `a=fingerprint` lines.
 
 ## Community Solutions
 

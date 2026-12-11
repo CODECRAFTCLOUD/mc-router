@@ -20,6 +20,7 @@ type Metrics struct {
 	LookupsDropped    *prometheus.CounterVec // kind (s, c)
 	AnswerRetries     *prometheus.CounterVec // outcome (recovered, exhausted)
 	VerifyShadow      *prometheus.CounterVec // result (ok, refused, unavailable), bound
+	IdentityRefusals  *prometheus.CounterVec // reason (refusal* in identity.go)
 }
 
 func NewMetrics(reg prometheus.Registerer) *Metrics {
@@ -58,8 +59,12 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "nethernet_verify_shadow_total",
 			Help: "Stage-1 shadow identity checks of joins to awake servers, counted once when their session ends, by result (ok, refused, unavailable: no signing keys) and whether the session had bound.",
 		}, []string{"result", "bound"}),
+		IdentityRefusals: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "nethernet_identity_refusals_total",
+			Help: "Joins refused by the identity check (a wake, or a join under a bot attack), by reason: missing, token_alg, token_sig, claims, cpk, fp_alg, fp_sig.",
+		}, []string{"reason"}),
 	}
-	reg.MustRegister(m.SignalingRequests, m.TLSHandshakes, m.WakeHolds, m.Sessions, m.UDPDropped, m.RegistryErrors, m.RegistryQueueFull, m.LookupsDropped, m.AnswerRetries, m.VerifyShadow)
+	reg.MustRegister(m.SignalingRequests, m.TLSHandshakes, m.WakeHolds, m.Sessions, m.UDPDropped, m.RegistryErrors, m.RegistryQueueFull, m.LookupsDropped, m.AnswerRetries, m.VerifyShadow, m.IdentityRefusals)
 	return m
 }
 
@@ -114,6 +119,12 @@ func (m *Metrics) wakeHold(outcome string) {
 func (m *Metrics) verifyShadow(result string, bound bool) {
 	if m != nil {
 		m.VerifyShadow.WithLabelValues(result, strconv.FormatBool(bound)).Inc()
+	}
+}
+
+func (m *Metrics) identityRefused(reason string) {
+	if m != nil {
+		m.IdentityRefusals.WithLabelValues(reason).Inc()
 	}
 }
 

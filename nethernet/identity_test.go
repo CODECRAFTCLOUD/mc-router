@@ -9,7 +9,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/sha512"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -24,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,7 +34,7 @@ var (
 	identKeysOnce           sync.Once
 	identRSA, identOtherRSA *rsa.PrivateKey
 	identCPK, identOtherCPK *ecdsa.PrivateKey
-	identP256               *ecdsa.PrivateKey
+	identP256, identP521    *ecdsa.PrivateKey
 	identFingerprintA       = "sha-256 CF:14:30:E1:94:92:52:CD:C0:82:76:FF:58:5E:4F:D4:6A:AA:C3:7D:CB:59:78:2F:B2:E4:E3:09:AF:79:64:EA"
 	identFingerprintB       = "sha-256 0A:0B:0C:0D:94:92:52:CD:C0:82:76:FF:58:5E:4F:D4:6A:AA:C3:7D:CB:59:78:2F:B2:E4:E3:09:AF:79:64:EA"
 	identStart              = time.Unix(1_800_000_000, 0)
@@ -56,6 +56,8 @@ func identKeys(t *testing.T) {
 		require.NoError(t, err)
 		identP256, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		require.NoError(t, err)
+		identP521, err = ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+		require.NoError(t, err)
 	})
 }
 
@@ -74,7 +76,7 @@ type identJWKS struct {
 	body    atomic.Pointer[[]byte]
 }
 
-func identServeJWKS(t *testing.T, keys map[string]*rsa.PublicKey) *identJWKS {
+func identServeJWKS(t *testing.T, keys map[string]crypto.PublicKey) *identJWKS {
 	t.Helper()
 	j := &identJWKS{}
 	j.setKeys(keys)
@@ -90,17 +92,29 @@ func identServeJWKS(t *testing.T, keys map[string]*rsa.PublicKey) *identJWKS {
 	return j
 }
 
-// setKeys replaces the key set the JWKS serves (a Microsoft key rotation).
-func (j *identJWKS) setKeys(keys map[string]*rsa.PublicKey) {
+// setKeys replaces the key set the JWKS serves (a Microsoft key rotation):
+// RSA keys as Microsoft serves them today, EC keys as RFC 7518 §6.2 does.
+func (j *identJWKS) setKeys(keys map[string]crypto.PublicKey) {
 	var set struct {
 		Keys []map[string]string `json:"keys"`
 	}
+	b64 := base64.RawURLEncoding.EncodeToString
 	for kid, k := range keys {
-		set.Keys = append(set.Keys, map[string]string{
-			"kty": "RSA", "use": "sig", "kid": kid, "x5t": kid,
-			"n": base64.RawURLEncoding.EncodeToString(k.N.Bytes()),
-			"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(k.E)).Bytes()),
-		})
+		switch k := k.(type) {
+		case *rsa.PublicKey:
+			set.Keys = append(set.Keys, map[string]string{
+				"kty": "RSA", "use": "sig", "kid": kid, "x5t": kid,
+				"n": b64(k.N.Bytes()), "e": b64(big.NewInt(int64(k.E)).Bytes()),
+			})
+		case *ecdsa.PublicKey:
+			size := (k.Curve.Params().BitSize + 7) / 8
+			x, y := make([]byte, size), make([]byte, size)
+			k.X.FillBytes(x)
+			k.Y.FillBytes(y)
+			set.Keys = append(set.Keys, map[string]string{
+				"kty": "EC", "use": "sig", "kid": kid, "crv": k.Curve.Params().Name, "x": b64(x), "y": b64(y),
+			})
+		}
 	}
 	body, err := json.Marshal(set)
 	if err != nil {
@@ -133,17 +147,55 @@ func identDefaultClaims(clock *identClock) map[string]any {
 }
 
 func identToken(header, claims map[string]any, key *rsa.PrivateKey) string {
+	return identTokenAs("RS256", header, claims, key)
+}
+
+// identTokenAs signs a token as the JWS alg signAlg, whatever its header says.
+func identTokenAs(signAlg string, header, claims map[string]any, key crypto.Signer) string {
 	input := identB64(header) + "." + identB64(claims)
-	sum := sha256.Sum256([]byte(input))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+	return input + "." + identSign(signAlg, input, key)
+}
+
+// identSign is the base64url JWS signature of input as signAlg (RFC 7518 §3):
+// RS* PKCS#1 v1.5, PS* PSS with a hash-sized salt, ES* fixed-size r||s.
+func identSign(signAlg, input string, key crypto.Signer) string {
+	h := map[string]crypto.Hash{"256": crypto.SHA256, "384": crypto.SHA384, "512": crypto.SHA512}[signAlg[2:]]
+	d := h.New()
+	d.Write([]byte(input))
+	sum := d.Sum(nil)
+	var sig []byte
+	var err error
+	switch k := key.(type) {
+	case *rsa.PrivateKey:
+		if signAlg[:2] == "PS" {
+			sig, err = rsa.SignPSS(rand.Reader, k, h, sum, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
+		} else {
+			sig, err = rsa.SignPKCS1v15(rand.Reader, k, h, sum)
+		}
+	case *ecdsa.PrivateKey:
+		var r, s *big.Int
+		r, s, err = ecdsa.Sign(rand.Reader, k, sum)
+		size := (k.Curve.Params().BitSize + 7) / 8
+		sig = make([]byte, 2*size)
+		if err == nil {
+			r.FillBytes(sig[:size])
+			s.FillBytes(sig[size:])
+		}
+	}
 	if err != nil {
 		panic(err)
 	}
-	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+	return base64.RawURLEncoding.EncodeToString(sig)
+}
+
+// identCurveAlg is the ES alg RFC 7518 §3.4 pairs with key's curve.
+func identCurveAlg(key *ecdsa.PrivateKey) string {
+	return map[int]string{256: "ES256", 384: "ES384", 521: "ES512"}[key.Curve.Params().BitSize]
 }
 
 // identFingerprintsJWS signs the canonical JSON of the given "a=fingerprint" values
-// (Mojang NetherNet onboarding guide §5.1 step 4) as a detached ES384 JWS.
+// (Mojang NetherNet onboarding guide §5.1 step 4) as a detached JWS: a correct
+// signature for key's curve, under a header naming alg.
 func identFingerprintsJWS(key *ecdsa.PrivateKey, alg string, fingerprints ...string) string {
 	type fp struct {
 		Algorithm string `json:"algorithm"`
@@ -166,16 +218,7 @@ func identFingerprintsJWS(key *ecdsa.PrivateKey, alg string, fingerprints ...str
 	}
 	header := identB64(map[string]string{"alg": alg})
 	input := header + "." + base64.RawURLEncoding.EncodeToString(payload)
-	sum := sha512.Sum384([]byte(input))
-	r, s, err := ecdsa.Sign(rand.Reader, key, sum[:])
-	if err != nil {
-		panic(err)
-	}
-	size := (key.Curve.Params().BitSize + 7) / 8
-	sig := make([]byte, 2*size)
-	r.FillBytes(sig[:size])
-	s.FillBytes(sig[size:])
-	return header + ".." + base64.RawURLEncoding.EncodeToString(sig)
+	return header + ".." + identSign(identCurveAlg(key), input, key)
 }
 
 func identEnvelope(token, fingerprints string) string {
@@ -213,7 +256,7 @@ func identSetup(t *testing.T) *identFixture {
 	t.Helper()
 	identKeys(t)
 	clock := &identClock{t: identStart}
-	jwks := identServeJWKS(t, map[string]*rsa.PublicKey{"kid-1": &identRSA.PublicKey})
+	jwks := identServeJWKS(t, map[string]crypto.PublicKey{"kid-1": &identRSA.PublicKey})
 	return &identFixture{clock: clock, jwks: jwks, v: NewIdentityVerifier(jwks.srv.URL, jwks.srv.Client(), clock.now)}
 }
 
@@ -359,15 +402,164 @@ func TestIdentityRejectsFingerprintsSignedByAnotherKey(t *testing.T) {
 	assert.Error(t, err, "the JWS must be signed by the token's cpk")
 }
 
-func TestIdentityRejectsFingerprintsThatAreNotES384(t *testing.T) {
-	f := identSetup(t)
-	der, err := x509.MarshalPKIXPublicKey(&identP256.PublicKey)
+// identCPKClaim is a cpk claim for pub: base64 DER (PKIX), as the auth service sends it.
+func identCPKClaim(pub crypto.PublicKey) string {
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		panic(err)
+	}
+	return base64.StdEncoding.EncodeToString(der)
+}
+
+// Guide §5.1 step 5: the alg is read from each JWS header. The token's alg must
+// be RS*, PS* or ES* and fit the JWKS key its kid names; the fingerprints' alg
+// must be the ES* of the cpk's curve (RFC 7518 §3.4). want is the refusal
+// reason, "" for accepted.
+func TestIdentityAlgMustFitTheKey(t *testing.T) {
+	identKeys(t)
+	p224, err := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
 	require.NoError(t, err)
+	cases := []struct {
+		name     string
+		alg, kid string // the token header
+		signAlg  string // how the token is really signed
+		signer   crypto.Signer
+		cpk      crypto.PublicKey
+		fpKey    *ecdsa.PrivateKey
+		fpAlg    string
+		want     string
+	}{
+		{"today's client: RS256 token, P-384 cpk, ES384 fingerprints", "RS256", "rsa", "RS256", identRSA, &identCPK.PublicKey, identCPK, "ES384", ""},
+		{"RS384 token", "RS384", "rsa", "RS384", identRSA, &identCPK.PublicKey, identCPK, "ES384", ""},
+		{"RS512 token", "RS512", "rsa", "RS512", identRSA, &identCPK.PublicKey, identCPK, "ES384", ""},
+		{"PS256 token", "PS256", "rsa", "PS256", identRSA, &identCPK.PublicKey, identCPK, "ES384", ""},
+		{"PS384 token", "PS384", "rsa", "PS384", identRSA, &identCPK.PublicKey, identCPK, "ES384", ""},
+		{"PS512 token", "PS512", "rsa", "PS512", identRSA, &identCPK.PublicKey, identCPK, "ES384", ""},
+		{"ES256 token, P-256 key", "ES256", "ec256", "ES256", identP256, &identCPK.PublicKey, identCPK, "ES384", ""},
+		{"ES384 token, P-384 key", "ES384", "ec384", "ES384", identOtherCPK, &identCPK.PublicKey, identCPK, "ES384", ""},
+		{"ES512 token, P-521 key", "ES512", "ec521", "ES512", identP521, &identCPK.PublicKey, identCPK, "ES384", ""},
+		{"P-256 cpk, ES256 fingerprints", "RS256", "rsa", "RS256", identRSA, &identP256.PublicKey, identP256, "ES256", ""},
+		{"P-521 cpk, ES512 fingerprints", "RS256", "rsa", "RS256", identRSA, &identP521.PublicKey, identP521, "ES512", ""},
+
+		{"RS256 header over an EC key", "RS256", "ec256", "ES256", identP256, &identCPK.PublicKey, identCPK, "ES384", "token_alg"},
+		{"PS256 header over an EC key", "PS256", "ec384", "ES384", identOtherCPK, &identCPK.PublicKey, identCPK, "ES384", "token_alg"},
+		{"ES256 header over an RSA key", "ES256", "rsa", "RS256", identRSA, &identCPK.PublicKey, identCPK, "ES384", "token_alg"},
+		{"ES384 header over a P-256 key", "ES384", "ec256", "ES256", identP256, &identCPK.PublicKey, identCPK, "ES384", "token_alg"},
+		{"ES256 header over a P-384 key", "ES256", "ec384", "ES384", identOtherCPK, &identCPK.PublicKey, identCPK, "ES384", "token_alg"},
+		{"lower-case rs256", "rs256", "rsa", "RS256", identRSA, &identCPK.PublicKey, identCPK, "ES384", "token_alg"},
+		{"EdDSA token", "EdDSA", "rsa", "RS256", identRSA, &identCPK.PublicKey, identCPK, "ES384", "token_alg"},
+		{"RS512 header, RS256 signature", "RS512", "rsa", "RS256", identRSA, &identCPK.PublicKey, identCPK, "ES384", "token_sig"},
+		{"PS256 header, RS256 signature", "PS256", "rsa", "RS256", identRSA, &identCPK.PublicKey, identCPK, "ES384", "token_sig"},
+		{"RS256 header, PS256 signature", "RS256", "rsa", "PS256", identRSA, &identCPK.PublicKey, identCPK, "ES384", "token_sig"},
+		{"ES256 token signed by another P-256 key", "ES256", "ec256", "ES256", identStrangerP256(t), &identCPK.PublicKey, identCPK, "ES384", "token_sig"},
+
+		{"ES384 fingerprints over a P-256 cpk", "RS256", "rsa", "RS256", identRSA, &identP256.PublicKey, identP256, "ES384", "fp_alg"},
+		{"ES256 fingerprints over a P-384 cpk", "RS256", "rsa", "RS256", identRSA, &identCPK.PublicKey, identCPK, "ES256", "fp_alg"},
+		{"ES512 fingerprints over a P-384 cpk", "RS256", "rsa", "RS256", identRSA, &identCPK.PublicKey, identCPK, "ES512", "fp_alg"},
+		{"RS256 fingerprints", "RS256", "rsa", "RS256", identRSA, &identCPK.PublicKey, identCPK, "RS256", "fp_alg"},
+		{"none fingerprints", "RS256", "rsa", "RS256", identRSA, &identCPK.PublicKey, identCPK, "none", "fp_alg"},
+		{"HS256 fingerprints", "RS256", "rsa", "RS256", identRSA, &identCPK.PublicKey, identCPK, "HS256", "fp_alg"},
+		{"fingerprints signed by another key", "RS256", "rsa", "RS256", identRSA, &identCPK.PublicKey, identOtherCPK, "ES384", "fp_sig"},
+		{"P-224 cpk", "RS256", "rsa", "RS256", identRSA, &p224.PublicKey, identP256, "ES256", "cpk"},
+		{"RSA cpk", "RS256", "rsa", "RS256", identRSA, &identOtherRSA.PublicKey, identCPK, "ES384", "cpk"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := identSetup(t)
+			f.jwks.setKeys(map[string]crypto.PublicKey{"rsa": &identRSA.PublicKey, "ec256": &identP256.PublicKey,
+				"ec384": &identOtherCPK.PublicKey, "ec521": &identP521.PublicKey})
+			claims := identDefaultClaims(f.clock)
+			claims["cpk"] = identCPKClaim(c.cpk)
+			token := identTokenAs(c.signAlg, map[string]any{"alg": c.alg, "kid": c.kid}, claims, c.signer)
+			fps := identFingerprintsJWS(c.fpKey, c.fpAlg, identFingerprintA)
+			got, err := f.v.Verify(context.Background(), identOffer(t, identEnvelope(token, fps), identFingerprintA))
+			if c.want == "" {
+				require.NoError(t, err)
+				assert.Equal(t, "2535400000000001", got.XUID)
+				return
+			}
+			require.ErrorIs(t, err, errIdentity)
+			assert.Equal(t, c.want, refusalReason(err))
+		})
+	}
+}
+
+// identStrangerP256 is a P-256 key that is not the one the JWKS serves as ec256.
+func identStrangerP256(t *testing.T) *ecdsa.PrivateKey {
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	return k
+}
+
+// Every refusal carries one of the fixed reasons; none and HS256 tokens are
+// refused on their alg before any key is fetched.
+func TestIdentityRefusalReasons(t *testing.T) {
+	f := identSetup(t)
 	claims := identDefaultClaims(f.clock)
-	claims["cpk"] = base64.StdEncoding.EncodeToString(der)
-	token := identToken(map[string]any{"alg": "RS256", "kid": "kid-1"}, claims, identRSA)
-	_, err = f.v.Verify(context.Background(), identOffer(t, identEnvelope(token, identFingerprintsJWS(identP256, "ES256", identFingerprintA)), identFingerprintA))
-	assert.Error(t, err, "a P-256 cpk / ES256 JWS is refused")
+	fps := identFingerprintsJWS(identCPK, "ES384", identFingerprintA)
+	reason := func(offer string) string {
+		t.Helper()
+		_, err := f.v.Verify(context.Background(), offer)
+		require.ErrorIs(t, err, errIdentity)
+		return refusalReason(err)
+	}
+
+	none := identB64(map[string]any{"alg": "none", "kid": "kid-1"}) + "." + identB64(claims) + "."
+	assert.Equal(t, "token_alg", reason(identOffer(t, identEnvelope(none, fps), identFingerprintA)))
+	input := identB64(map[string]any{"alg": "HS256", "kid": "kid-1"}) + "." + identB64(claims)
+	mac := hmac.New(sha256.New, x509.MarshalPKCS1PublicKey(&identRSA.PublicKey))
+	mac.Write([]byte(input))
+	hs := input + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	assert.Equal(t, "token_alg", reason(identOffer(t, identEnvelope(hs, fps), identFingerprintA)))
+	assert.EqualValues(t, 0, f.jwks.fetches.Load(), "an alg outside the allowlist never reaches the JWKS")
+
+	assert.Equal(t, "missing", reason(identLineRE.ReplaceAllString(f.offer(t, nil), "a=ice-options:trickle\r")))
+	assert.Equal(t, "missing", reason(identOffer(t, "bm90LWEtdG9rZW4=", identFingerprintA)))
+	assert.Equal(t, "claims", reason(f.offer(t, func(_, c map[string]any) { c["iss"] = "https://evil.example/" })))
+	assert.Equal(t, "claims", reason(f.offer(t, func(_, c map[string]any) { c["exp"] = identStart.Add(-time.Hour).Unix() })))
+	assert.Equal(t, "token_sig", reason(f.offer(t, func(h, _ map[string]any) { h["kid"] = "kid-unknown" })))
+}
+
+// nethernet_identity_refusals_total counts each refused join once, by reason,
+// on the wake path and under a bot attack.
+func TestIdentityRefusalsAreCountedByReason(t *testing.T) {
+	count := func(m *Metrics, reason string) float64 {
+		return testutil.ToFloat64(m.IdentityRefusals.WithLabelValues(reason))
+	}
+	t.Run("wake", func(t *testing.T) {
+		f := newSigFixture(t)
+		f.opts.WakeHold = 200 * time.Millisecond // the verified join below is never ready
+		f.asleep()
+		addr := f.serve(t, 19132)
+		for _, offer := range []string{
+			identLineRE.ReplaceAllString(f.validOffer(t), "a=ice-options:trickle\r"),
+			f.ident.offer(t, func(h, _ map[string]any) { h["alg"] = "HS256" }),
+			f.ident.offer(t, func(h, _ map[string]any) { h["alg"] = "none" }),
+		} {
+			resp, _ := sigDo(t, addr, sigReq{body: offer})
+			require.NotNil(t, resp)
+			require.Equal(t, http.StatusForbidden, resp.StatusCode)
+		}
+		assert.Equal(t, 1.0, count(f.metrics, "missing"))
+		assert.Equal(t, 2.0, count(f.metrics, "token_alg"))
+		assert.Equal(t, 2, testutil.CollectAndCount(f.metrics.IdentityRefusals), "no other reason counted")
+
+		resp, _ := sigDo(t, addr, sigReq{body: f.validOffer(t)})
+		require.NotNil(t, resp)
+		assert.Equal(t, []float64{1, 2}, []float64{count(f.metrics, "missing"), count(f.metrics, "token_alg")},
+			"a verified join counts nothing")
+		assert.Equal(t, 2, testutil.CollectAndCount(f.metrics.IdentityRefusals))
+	})
+	t.Run("under attack", func(t *testing.T) {
+		f := newBotFixture(t, true)
+		f.bot.Guard.ForceAttackForTest(sigServer)
+		addr := f.serve(t, 19132)
+		resp, _ := sigDo(t, addr, sigReq{body: f.ident.offer(t, func(h, _ map[string]any) { h["alg"] = "HS256" })})
+		require.NotNil(t, resp)
+		require.Equal(t, http.StatusForbidden, resp.StatusCode)
+		assert.Equal(t, 1.0, count(f.metrics, "token_alg"))
+		assert.Equal(t, 1, testutil.CollectAndCount(f.metrics.IdentityRefusals))
+	})
 }
 
 func TestIdentityRejectsAnAttachedPayload(t *testing.T) {
@@ -494,8 +686,8 @@ func TestIdentityRefreshPicksUpARotatedKey(t *testing.T) {
 	_, err := f.v.Verify(context.Background(), f.offer(t, nil)) // warms the cache with kid-1
 	require.NoError(t, err)
 
-	f.jwks.setKeys(map[string]*rsa.PublicKey{"kid-2": &identOtherRSA.PublicKey}) // kid-1 rotated out
-	require.NoError(t, f.v.Refresh(context.Background()))                        // inside the minute
+	f.jwks.setKeys(map[string]crypto.PublicKey{"kid-2": &identOtherRSA.PublicKey}) // kid-1 rotated out
+	require.NoError(t, f.v.Refresh(context.Background()))                          // inside the minute
 
 	token := identToken(map[string]any{"alg": "RS256", "kid": "kid-2"}, identDefaultClaims(f.clock), identOtherRSA)
 	_, err = f.v.Verify(context.Background(), identOffer(t, identEnvelope(token, identFingerprintsJWS(identCPK, "ES384", identFingerprintA)), identFingerprintA))

@@ -7,8 +7,8 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
-	"crypto/sha256"
-	"crypto/sha512"
+	_ "crypto/sha256" // crypto.SHA256.New
+	_ "crypto/sha512" // crypto.SHA384.New, crypto.SHA512.New
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -36,12 +36,102 @@ const (
 
 var errIdentity = errors.New("identity rejected")
 
-func identityErr(reason string) error { return fmt.Errorf("%w: %s", errIdentity, reason) }
+// The reason label of nethernet_identity_refusals_total, one per refusal.
+const (
+	refusalMissing  = "missing"   // no usable a=identity, a=fingerprint or assertion
+	refusalTokenAlg = "token_alg" // the token's alg is not allowed or does not fit its key
+	refusalTokenSig = "token_sig" // the token's signature does not verify (or its key is unknown or unloaded)
+	refusalClaims   = "claims"    // iss, aud, exp, xid or xname
+	refusalCPK      = "cpk"       // the cpk claim is not a P-256, P-384 or P-521 key
+	refusalFPAlg    = "fp_alg"    // the fingerprints' alg is not the ES* of the cpk's curve
+	refusalFPSig    = "fp_sig"    // the fingerprints' JWS does not verify for this offer
+)
+
+// identityRefusal is every Verify error: it matches errIdentity and carries
+// the reason it is counted under.
+type identityRefusal struct{ reason, msg string }
+
+func (e *identityRefusal) Error() string { return "identity rejected: " + e.msg }
+func (e *identityRefusal) Unwrap() error { return errIdentity }
+
+func identityErr(reason, msg string) error { return &identityRefusal{reason, msg} }
+
+// refusalReason is the counter label of a Verify error.
+func refusalReason(err error) string {
+	if r, ok := errors.AsType[*identityRefusal](err); ok {
+		return r.reason
+	}
+	return refusalMissing
+}
 
 // ErrNoSigningKeys is Verify's error while no Microsoft signing keys are
 // loaded: the router cannot tell a real player from a forged one. It still
 // matches errIdentity, so callers that refuse on any error keep refusing.
-var ErrNoSigningKeys = identityErr("no Minecraft signing keys loaded")
+var ErrNoSigningKeys = identityErr(refusalTokenSig, "no Minecraft signing keys loaded")
+
+// jwsHashes are the only JWS algs Verify reads (RFC 7518 §3.1), with their
+// hash. none and HS* are absent on purpose: an HMAC "keyed" with a public key
+// is the classic alg-confusion forgery.
+var jwsHashes = map[string]crypto.Hash{
+	"RS256": crypto.SHA256, "RS384": crypto.SHA384, "RS512": crypto.SHA512,
+	"PS256": crypto.SHA256, "PS384": crypto.SHA384, "PS512": crypto.SHA512,
+	"ES256": crypto.SHA256, "ES384": crypto.SHA384, "ES512": crypto.SHA512,
+}
+
+// curveAlg is the one ES alg RFC 7518 §3.4 pairs with an EC key's curve; ""
+// for any other curve.
+func curveAlg(k *ecdsa.PublicKey) string {
+	switch k.Curve {
+	case elliptic.P256():
+		return "ES256"
+	case elliptic.P384():
+		return "ES384"
+	case elliptic.P521():
+		return "ES512"
+	}
+	return ""
+}
+
+// algFits reports whether alg may be verified with pub: the key decides, never
+// the header alone. An RSA key takes RS* or PS*, an EC key only its curve's ES*.
+func algFits(alg string, pub crypto.PublicKey) bool {
+	if _, ok := jwsHashes[alg]; !ok {
+		return false
+	}
+	switch k := pub.(type) {
+	case *rsa.PublicKey:
+		return strings.HasPrefix(alg, "RS") || strings.HasPrefix(alg, "PS")
+	case *ecdsa.PublicKey:
+		return alg == curveAlg(k)
+	}
+	return false
+}
+
+// verifyJWS checks sig over input as alg with pub; alg must already fit pub.
+// ES* signatures are the fixed-size r||s of RFC 7518 §3.4.
+func verifyJWS(alg string, pub crypto.PublicKey, input string, sig []byte) bool {
+	if !algFits(alg, pub) {
+		return false
+	}
+	h := jwsHashes[alg]
+	d := h.New()
+	d.Write([]byte(input))
+	sum := d.Sum(nil)
+	switch k := pub.(type) {
+	case *rsa.PublicKey:
+		if strings.HasPrefix(alg, "PS") {
+			return rsa.VerifyPSS(k, h, sum, sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}) == nil
+		}
+		return rsa.VerifyPKCS1v15(k, h, sum, sig) == nil
+	case *ecdsa.PublicKey:
+		size := (k.Curve.Params().BitSize + 7) / 8
+		if len(sig) != 2*size {
+			return false
+		}
+		return ecdsa.Verify(k, sum, new(big.Int).SetBytes(sig[:size]), new(big.Int).SetBytes(sig[size:]))
+	}
+	return false
+}
 
 // IdentityVerifier checks the Minecraft identity a NetherNet offer carries
 // (spec §19.14) before the router may wake a server. It never logs a token.
@@ -52,7 +142,7 @@ type IdentityVerifier struct {
 
 	fetchMu   sync.Mutex // one JWKS fetch at a time
 	mu        sync.RWMutex
-	keys      map[string]*rsa.PublicKey
+	keys      map[string]crypto.PublicKey // *rsa.PublicKey or *ecdsa.PublicKey
 	lastFetch time.Time
 
 	// OnKeys, when set before first use, is called after every JWKS fetch
@@ -67,15 +157,17 @@ func NewIdentityVerifier(jwksURL string, hc *http.Client, now func() time.Time) 
 	if now == nil {
 		now = time.Now
 	}
-	return &IdentityVerifier{jwksURL: jwksURL, hc: hc, now: now, keys: map[string]*rsa.PublicKey{}}
+	return &IdentityVerifier{jwksURL: jwksURL, hc: hc, now: now, keys: map[string]crypto.PublicKey{}}
 }
 
 // Verify reads the offer's a=identity (Mojang NetherNet onboarding guide
-// §5.1): the GameServerToken must be an RS256 JWT from Microsoft's keys with
-// the expected iss, aud and exp, and its detached ES384 "fingerprints" JWS,
-// signed by the token's cpk, must cover exactly this offer's a=fingerprint
-// lines. This proves a real Minecraft player, not this exact offer: an
-// assertion lifted whole, with its a=fingerprint line, still verifies until
+// §5.1): the GameServerToken must be a JWT from Microsoft's keys with the
+// expected iss, aud and exp, its alg read from the header within RS*, PS* and
+// ES* and fitting the key (algFits), and its detached "fingerprints" JWS,
+// signed by the token's cpk (P-256, P-384 or P-521) as that curve's ES*, must
+// cover exactly this offer's a=fingerprint lines. This proves a real Minecraft
+// player, not this exact offer: an assertion lifted whole, with its
+// a=fingerprint line, still verifies until
 // exp and can cause a wake, but never a join, because DTLS needs the private
 // key behind that fingerprint (guide §5.1; R34 caps wakes per XUID in B3).
 func (v *IdentityVerifier) Verify(ctx context.Context, offerSDP string) (Identity, error) {
@@ -88,21 +180,21 @@ func (v *IdentityVerifier) Verify(ctx context.Context, offerSDP string) (Identit
 		} else if val, ok := strings.CutPrefix(l, "a=fingerprint:"); ok {
 			f := strings.Fields(val)
 			if len(f) != 2 {
-				return Identity{}, identityErr("malformed a=fingerprint")
+				return Identity{}, identityErr(refusalMissing, "malformed a=fingerprint")
 			}
 			fps = append(fps, sdpFingerprint{Algorithm: f[0], Digest: f[1]})
 		}
 	}
 	if seen != 1 || identity == "" {
-		return Identity{}, identityErr("offer needs exactly one a=identity")
+		return Identity{}, identityErr(refusalMissing, "offer needs exactly one a=identity")
 	}
 	if len(fps) == 0 {
-		return Identity{}, identityErr("offer has no a=fingerprint")
+		return Identity{}, identityErr(refusalMissing, "offer has no a=fingerprint")
 	}
 
 	raw, err := decodeAnyBase64(identity)
 	if err != nil {
-		return Identity{}, identityErr("a=identity is not base64")
+		return Identity{}, identityErr(refusalMissing, "a=identity is not base64")
 	}
 	var envelope struct {
 		Assertion string `json:"assertion"`
@@ -113,7 +205,7 @@ func (v *IdentityVerifier) Verify(ctx context.Context, offerSDP string) (Identit
 	}
 	if json.Unmarshal(raw, &envelope) != nil || json.Unmarshal([]byte(envelope.Assertion), &assertion) != nil ||
 		assertion.Token == "" || assertion.Fingerprints == "" {
-		return Identity{}, identityErr("malformed identity assertion")
+		return Identity{}, identityErr(refusalMissing, "malformed identity assertion")
 	}
 
 	claims, err := v.verifyToken(ctx, assertion.Token)
@@ -149,38 +241,43 @@ func (v *IdentityVerifier) verifyToken(ctx context.Context, token string) (token
 	var claims tokenClaims
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return claims, identityErr("token is not a JWS")
+		return claims, identityErr(refusalTokenAlg, "token is not a JWS")
 	}
 	var h jwsHeader
-	if decodeJSONSegment(parts[0], &h) != nil || h.Alg != "RS256" || len(h.Crit) > 0 {
-		return claims, identityErr("token alg must be RS256")
+	if decodeJSONSegment(parts[0], &h) != nil || len(h.Crit) > 0 {
+		return claims, identityErr(refusalTokenAlg, "token header is malformed")
+	}
+	if _, ok := jwsHashes[h.Alg]; !ok { // refused before any JWKS fetch
+		return claims, identityErr(refusalTokenAlg, "token alg is not allowed")
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return claims, identityErr("token signature is not base64url")
+		return claims, identityErr(refusalTokenSig, "token signature is not base64url")
 	}
 	key, err := v.key(ctx, h.Kid)
 	if err != nil {
 		return claims, err
 	}
-	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if rsa.VerifyPKCS1v15(key, crypto.SHA256, sum[:], sig) != nil {
-		return claims, identityErr("token signature does not verify")
+	if !algFits(h.Alg, key) {
+		return claims, identityErr(refusalTokenAlg, "token alg does not fit its key")
+	}
+	if !verifyJWS(h.Alg, key, parts[0]+"."+parts[1], sig) {
+		return claims, identityErr(refusalTokenSig, "token signature does not verify")
 	}
 	if decodeJSONSegment(parts[1], &claims) != nil {
-		return claims, identityErr("token claims are malformed")
+		return claims, identityErr(refusalClaims, "token claims are malformed")
 	}
 	if claims.Iss != identityIssuer {
-		return claims, identityErr("token issuer")
+		return claims, identityErr(refusalClaims, "token issuer")
 	}
 	if !audienceHas(claims.Aud, identityAudience) {
-		return claims, identityErr("token audience")
+		return claims, identityErr(refusalClaims, "token audience")
 	}
 	if claims.Exp == 0 || v.now().After(time.Unix(claims.Exp, 0).Add(identitySkew)) {
-		return claims, identityErr("token expired")
+		return claims, identityErr(refusalClaims, "token expired")
 	}
 	if claims.XID == "" || claims.XName == "" {
-		return claims, identityErr("token names no player")
+		return claims, identityErr(refusalClaims, "token names no player")
 	}
 	return claims, nil
 }
@@ -194,20 +291,22 @@ func audienceHas(raw json.RawMessage, want string) bool {
 	return json.Unmarshal(raw, &many) == nil && slices.Contains(many, want)
 }
 
-// parseCPK reads the token's cpk claim: base64 DER (PKIX) of a P-384 key, as
-// the same issuer's login token carries it (gophertunnel login.ParsePublicKey).
+// parseCPK reads the token's cpk claim: base64 DER (PKIX) of an EC key, as the
+// same issuer's login token carries it (gophertunnel login.ParsePublicKey).
+// Today's client sends P-384; P-256 and P-521 are taken too, since the guide
+// reads the fingerprints' alg from its header (§5.1 step 5).
 func parseCPK(cpk string) (*ecdsa.PublicKey, error) {
 	der, err := decodeAnyBase64(cpk)
 	if err != nil {
-		return nil, identityErr("cpk is not base64")
+		return nil, identityErr(refusalCPK, "cpk is not base64")
 	}
 	pub, err := x509.ParsePKIXPublicKey(der)
 	if err != nil {
-		return nil, identityErr("cpk is not a public key")
+		return nil, identityErr(refusalCPK, "cpk is not a public key")
 	}
 	ec, ok := pub.(*ecdsa.PublicKey)
-	if !ok || ec.Curve != elliptic.P384() {
-		return nil, identityErr("cpk must be a P-384 key")
+	if !ok || curveAlg(ec) == "" {
+		return nil, identityErr(refusalCPK, "cpk must be a P-256, P-384 or P-521 key")
 	}
 	return ec, nil
 }
@@ -235,24 +334,22 @@ func canonicalFingerprints(fps []sdpFingerprint) ([]byte, error) {
 func verifyFingerprints(jws string, fps []sdpFingerprint, cpk *ecdsa.PublicKey) error {
 	parts := strings.Split(jws, ".")
 	if len(parts) != 3 || parts[1] != "" {
-		return identityErr("fingerprints must be a detached JWS")
+		return identityErr(refusalFPSig, "fingerprints must be a detached JWS")
 	}
 	var h jwsHeader
-	if decodeJSONSegment(parts[0], &h) != nil || h.Alg != "ES384" || len(h.Crit) > 0 {
-		return identityErr("fingerprints alg must be ES384")
+	if decodeJSONSegment(parts[0], &h) != nil || len(h.Crit) > 0 || !algFits(h.Alg, cpk) {
+		return identityErr(refusalFPAlg, "fingerprints alg must be "+curveAlg(cpk)+" for this cpk")
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil || len(sig) != 96 {
-		return identityErr("fingerprints signature must be 96 bytes r||s")
+	if err != nil {
+		return identityErr(refusalFPSig, "fingerprints signature is not base64url")
 	}
 	payload, err := canonicalFingerprints(fps)
 	if err != nil {
-		return identityErr("fingerprints payload")
+		return identityErr(refusalFPSig, "fingerprints payload")
 	}
-	sum := sha512.Sum384([]byte(parts[0] + "." + base64.RawURLEncoding.EncodeToString(payload)))
-	r, s := new(big.Int).SetBytes(sig[:48]), new(big.Int).SetBytes(sig[48:])
-	if !ecdsa.Verify(cpk, sum[:], r, s) {
-		return identityErr("fingerprints do not match this offer")
+	if !verifyJWS(h.Alg, cpk, parts[0]+"."+base64.RawURLEncoding.EncodeToString(payload), sig) {
+		return identityErr(refusalFPSig, "fingerprints do not match this offer")
 	}
 	return nil
 }
@@ -260,7 +357,7 @@ func verifyFingerprints(jws string, fps []sdpFingerprint, cpk *ecdsa.PublicKey) 
 // key returns the JWKS key for kid. An unknown kid refetches the JWKS at most
 // once per jwksRefetchEvery (every jwksRetryEmpty while no keys are cached); a
 // failed fetch keeps the cached keys.
-func (v *IdentityVerifier) key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+func (v *IdentityVerifier) key(ctx context.Context, kid string) (crypto.PublicKey, error) {
 	if k := v.cachedKey(kid); k != nil {
 		return k, nil
 	}
@@ -290,7 +387,7 @@ func (v *IdentityVerifier) key(ctx context.Context, kid string) (*rsa.PublicKey,
 	if empty {
 		return nil, ErrNoSigningKeys
 	}
-	return nil, identityErr("token signed by an unknown key")
+	return nil, identityErr(refusalTokenSig, "token signed by an unknown key")
 }
 
 // Refresh fetches the JWKS now, whatever the refetch limit. On failure it keeps
@@ -324,13 +421,13 @@ func (v *IdentityVerifier) fetchLocked(ctx context.Context) error {
 	return err
 }
 
-func (v *IdentityVerifier) cachedKey(kid string) *rsa.PublicKey {
+func (v *IdentityVerifier) cachedKey(kid string) crypto.PublicKey {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	return v.keys[kid]
 }
 
-func (v *IdentityVerifier) fetchJWKS(ctx context.Context) (map[string]*rsa.PublicKey, error) {
+func (v *IdentityVerifier) fetchJWKS(ctx context.Context) (map[string]crypto.PublicKey, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.jwksURL, nil)
 	if err != nil {
 		return nil, err
@@ -345,26 +442,45 @@ func (v *IdentityVerifier) fetchJWKS(ctx context.Context) (map[string]*rsa.Publi
 	}
 	var set struct {
 		Keys []struct {
-			Kty, Use, Kid, N, E string
+			Kty, Use, Kid, N, E, Crv, X, Y string
 		} `json:"keys"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&set); err != nil {
 		return nil, fmt.Errorf("JWKS decode: %w", err)
 	}
-	keys := map[string]*rsa.PublicKey{}
+	keys := map[string]crypto.PublicKey{}
 	for _, k := range set.Keys {
-		if k.Kty != "RSA" || (k.Use != "" && k.Use != "sig") || k.Kid == "" {
+		if (k.Use != "" && k.Use != "sig") || k.Kid == "" {
 			continue
 		}
-		n, errN := base64.RawURLEncoding.DecodeString(k.N)
-		e, errE := base64.RawURLEncoding.DecodeString(k.E)
-		if errN != nil || errE != nil || len(e) == 0 || len(e) > 4 {
-			continue
+		switch k.Kty {
+		case "RSA": // what Microsoft serves today
+			n, errN := base64.RawURLEncoding.DecodeString(k.N)
+			e, errE := base64.RawURLEncoding.DecodeString(k.E)
+			if errN != nil || errE != nil || len(e) == 0 || len(e) > 4 {
+				continue
+			}
+			keys[k.Kid] = &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(new(big.Int).SetBytes(e).Int64())}
+		case "EC": // RFC 7518 §6.2; ParseUncompressedPublicKey refuses a point off the curve
+			curve := map[string]elliptic.Curve{"P-256": elliptic.P256(), "P-384": elliptic.P384(), "P-521": elliptic.P521()}[k.Crv]
+			x, errX := base64.RawURLEncoding.DecodeString(k.X)
+			y, errY := base64.RawURLEncoding.DecodeString(k.Y)
+			if curve == nil || errX != nil || errY != nil {
+				continue
+			}
+			size := (curve.Params().BitSize + 7) / 8
+			if len(x) != size || len(y) != size {
+				continue
+			}
+			pub, err := ecdsa.ParseUncompressedPublicKey(curve, append(append([]byte{4}, x...), y...))
+			if err != nil {
+				continue
+			}
+			keys[k.Kid] = pub
 		}
-		keys[k.Kid] = &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(new(big.Int).SetBytes(e).Int64())}
 	}
 	if len(keys) == 0 {
-		return nil, errors.New("JWKS has no usable RSA signing keys")
+		return nil, errors.New("JWKS has no usable signing keys")
 	}
 	return keys, nil
 }

@@ -282,6 +282,7 @@ func TestShadowResultCountedOnceAtDrop(t *testing.T) {
 	shadow := f.metrics.VerifyShadow
 	assert.Equal(t, 1.0, testutil.ToFloat64(shadow.WithLabelValues("refused", "false")))
 	assert.Equal(t, 1, testutil.CollectAndCount(shadow), "counted once, at the drop")
+	assert.Equal(t, 0, testutil.CollectAndCount(f.metrics.IdentityRefusals), "a shadow check refuses no one")
 }
 
 func TestShadowSkipsTheWakePath(t *testing.T) {
