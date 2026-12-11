@@ -39,11 +39,11 @@ var errIdentity = errors.New("identity rejected")
 // The reason label of nethernet_identity_refusals_total, one per refusal.
 const (
 	refusalMissing   = "missing"   // no usable a=identity, a=fingerprint or assertion
-	refusalMalformed = "malformed" // the token or the fingerprints JWS does not parse
+	refusalMalformed = "malformed" // the token or the fingerprints JWS does not parse (checked before any signature)
 	refusalNoKeys    = "no_keys"   // no Microsoft signing keys loaded: real players are refused too
 	refusalTokenAlg  = "token_alg" // the token's alg is not allowed, does not fit its key, or it has crit
 	refusalTokenSig  = "token_sig" // the token's signature does not verify, or its key is unknown
-	refusalClaims    = "claims"    // iss, aud, exp, xid or xname
+	refusalClaims    = "claims"    // signed claims that do not decode, or iss, aud, exp, xid or xname
 	refusalCPK       = "cpk"       // the cpk claim is not a P-256, P-384 or P-521 key
 	refusalFPAlg     = "fp_alg"    // the fingerprints' alg is not the ES* of the cpk's curve, or it has crit
 	refusalFPSig     = "fp_sig"    // the fingerprints' JWS does not verify for this offer
@@ -270,7 +270,7 @@ func (v *IdentityVerifier) verifyToken(ctx context.Context, token string) (token
 		return claims, identityErr(refusalTokenSig, "token signature does not verify")
 	}
 	if decodeJSONSegment(parts[1], &claims) != nil {
-		return claims, identityErr(refusalMalformed, "token claims are malformed")
+		return claims, identityErr(refusalClaims, "token claims are malformed")
 	}
 	if claims.Iss != identityIssuer {
 		return claims, identityErr(refusalClaims, "token issuer")

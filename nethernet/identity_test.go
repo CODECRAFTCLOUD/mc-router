@@ -526,6 +526,11 @@ func TestIdentityRefusalReasons(t *testing.T) {
 	assert.Equal(t, "claims", reason(f.offer(t, func(_, c map[string]any) { c["iss"] = "https://evil.example/" })))
 	assert.Equal(t, "claims", reason(f.offer(t, func(_, c map[string]any) { c["exp"] = identStart.Add(-time.Hour).Unix() })))
 	assert.Equal(t, "token_sig", reason(f.offer(t, func(h, _ map[string]any) { h["kid"] = "kid-unknown" })))
+	// Claims that do not decode passed Microsoft's signature: a real token
+	// refused on content, so claims, not the malformed a bot fills for free.
+	signedJunk := identB64(map[string]any{"alg": "RS256", "kid": "kid-1"}) + "." + base64.RawURLEncoding.EncodeToString([]byte("not json"))
+	signedJunk += "." + identSign("RS256", signedJunk, identRSA)
+	assert.Equal(t, "claims", reason(identOffer(t, identEnvelope(signedJunk, fps), identFingerprintA)))
 
 	// A token or JWS that does not parse is malformed, never an alg refusal.
 	good := identToken(map[string]any{"alg": "RS256", "kid": "kid-1"}, claims, identRSA)
@@ -535,10 +540,6 @@ func TestIdentityRefusalReasons(t *testing.T) {
 		"header not base64url":    "!!!" + good[strings.IndexByte(good, '.'):],
 		"header not JSON":         notJSON + good[strings.IndexByte(good, '.'):],
 		"signature not base64url": good[:identLastDot(good)+1] + "!!!",
-		"claims not JSON": func() string { // correctly signed, so only the parse can refuse it
-			input := identB64(map[string]any{"alg": "RS256", "kid": "kid-1"}) + "." + notJSON
-			return input + "." + identSign("RS256", input, identRSA)
-		}(),
 	} {
 		assert.Equal(t, "malformed", reason(identOffer(t, identEnvelope(tok, fps), identFingerprintA)), name)
 	}
@@ -577,6 +578,12 @@ func TestIdentityRefusesBadSignatureBytes(t *testing.T) {
 	withSig := func(jws string, sig []byte) string {
 		return jws[:identLastDot(jws)+1] + base64.RawURLEncoding.EncodeToString(sig)
 	}
+	// padS is a valid r||s with a zero byte before s: the same r and s values
+	// in a non-canonical length, which only the exact-length check refuses.
+	padS := func(sig []byte) []byte {
+		half := len(sig) / 2
+		return append(append(append([]byte{}, sig[:half]...), 0), sig[half:]...)
+	}
 	realSig := func(jws string) []byte {
 		b, err := base64.RawURLEncoding.DecodeString(jws[identLastDot(jws)+1:])
 		require.NoError(t, err)
@@ -601,11 +608,12 @@ func TestIdentityRefusesBadSignatureBytes(t *testing.T) {
 		{"fingerprints signature of 10 bytes", rs, withSig(fps, make([]byte, 10)), "fp_sig"},
 		{"empty fingerprints signature", rs, withSig(fps, nil), "fp_sig"},
 		{"fingerprints signature of 95 bytes", rs, withSig(fps, realSig(fps)[:95]), "fp_sig"},
-		{"fingerprints signature of 97 bytes", rs, withSig(fps, append(realSig(fps), 0)), "fp_sig"},
+		{"fingerprints signature of 97 bytes, r||0x00||s", rs, withSig(fps, padS(realSig(fps))), "fp_sig"},
 		{"ES256 token signature of 10 bytes", withSig(es256, make([]byte, 10)), fps, "token_sig"},
 		{"empty ES256 token signature", withSig(es256, nil), fps, "token_sig"},
 		{"ES512 token signature of 131 bytes", withSig(es512, realSig(es512)[:131]), fps, "token_sig"},
-		{"ES512 token signature of 133 bytes", withSig(es512, append(realSig(es512), 0)), fps, "token_sig"},
+		{"ES512 token signature of 133 bytes, r||0x00||s", withSig(es512, padS(realSig(es512))), fps, "token_sig"},
+		{"ES256 token signature of 65 bytes, r||0x00||s", withSig(es256, padS(realSig(es256))), fps, "token_sig"},
 		{"RS256 token signature of 10 bytes", withSig(rs, make([]byte, 10)), fps, "token_sig"},
 		{"empty RS256 token signature", withSig(rs, nil), fps, "token_sig"},
 		{"PS256 token with a 20-byte salt", pss(20), fps, "token_sig"},
@@ -666,6 +674,13 @@ func TestIdentityRefusalLogIsSampled(t *testing.T) {
 	got = lines("nethernet: join refused before wake")
 	require.Len(t, got, 2)
 	assert.Equal(t, 2, got[1].Data["suppressed"], "the next line says how many it held back")
+
+	advance(time.Second)
+	join()
+	got = lines("nethernet: join refused before wake")
+	require.Len(t, got, 3)
+	assert.Equal(t, 0, got[2].Data["suppressed"], "a logged line resets the held-back count")
+	assert.Equal(t, 5.0, testutil.ToFloat64(f.metrics.IdentityRefusals.WithLabelValues("token_alg")))
 
 	t.Run("under attack", func(t *testing.T) {
 		hook.Reset()

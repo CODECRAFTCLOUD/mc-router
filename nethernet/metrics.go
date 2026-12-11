@@ -62,7 +62,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}, []string{"result", "bound"}),
 		IdentityRefusals: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "nethernet_identity_refusals_total",
-			Help: "Joins refused by the identity check (a wake, or a join under a bot attack), by reason: missing, token_alg, token_sig, claims, cpk, fp_alg, fp_sig.",
+			Help: "Joins refused by the identity check (a wake, or a join under a bot attack), by reason: missing, malformed, no_keys, token_alg, token_sig, claims, cpk, fp_alg, fp_sig.",
 		}, []string{"reason"}),
 		AsleepCards: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "nethernet_asleep_cards_total",
