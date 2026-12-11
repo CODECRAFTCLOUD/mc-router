@@ -96,6 +96,25 @@ func (t *RouteTable) mints(serverID string) bool {
 	return found
 }
 
+// count is the number of Services with a route.
+func (t *RouteTable) count() int {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return len(t.entries)
+}
+
+// hasServer reports whether serverID has a route now.
+func (t *RouteTable) hasServer(serverID string) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, e := range t.entries {
+		if e.backend.ServerID == serverID {
+			return true
+		}
+	}
+	return false
+}
+
 // normalizeHost lowercases, strips a ":port" and a trailing ".".
 func normalizeHost(host string) string {
 	host = strings.TrimSpace(host)

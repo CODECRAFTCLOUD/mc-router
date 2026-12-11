@@ -59,8 +59,8 @@ type sigBackend struct {
 	mu     sync.Mutex
 	host   string
 	offer  string
-	uri    string // the request-target as received, still escaped
-	card   string // when set, the GET body in place of the default card
+	uri    string   // the request-target as received, still escaped
+	card   *sigCard // when set, the GET answer in place of the default card
 	answer func(n int32) string
 	status func(n int32) int // when set, the POST status for answer n
 }
@@ -75,11 +75,12 @@ func startSigBackend(t *testing.T) *sigBackend {
 		answer, status, card := b.answer, b.status, b.card
 		b.mu.Unlock()
 		if r.Method == http.MethodGet {
-			if card == "" {
-				card = `{"name":"awake card"}`
+			if card == nil {
+				card = &sigCard{http.StatusOK, `{"name":"awake card"}`}
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(card))
+			w.WriteHeader(card.status)
+			_, _ = w.Write([]byte(card.body))
 			return
 		}
 		b.posts.Add(1)
@@ -102,7 +103,16 @@ func startSigBackend(t *testing.T) *sigBackend {
 
 func (b *sigBackend) setAnswer(f func(n int32) string) { b.mu.Lock(); b.answer = f; b.mu.Unlock() }
 
-func (b *sigBackend) setCard(card string) { b.mu.Lock(); b.card = card; b.mu.Unlock() }
+type sigCard struct {
+	status int
+	body   string
+}
+
+func (b *sigBackend) setCard(status int, body string) {
+	b.mu.Lock()
+	b.card = &sigCard{status, body}
+	b.mu.Unlock()
+}
 
 func (b *sigBackend) setStatus(f func(n int32) int) { b.mu.Lock(); b.status = f; b.mu.Unlock() }
 
@@ -457,6 +467,36 @@ func TestSignalServesTheCertificateItChecked(t *testing.T) {
 	assert.Equal(t, first.Leaf.Raw, c.ConnectionState().PeerCertificates[0].Raw, "the pair that was checked is the pair served")
 }
 
+// sigCardNone is the asleep card with neither protocol nor version.
+const sigCardNone = `{"name":"Sleeping \"Survival\" - join to wake","level":"","players":0,"maxPlayers":0,"gameType":0}`
+
+// sigBDSCard is the start of a real awake BDS 26.70 card.
+const sigBDSCard = `{"dataVersion":7,"name":"awake","protocol":2259,"version":"26.70","level":"w","players":1,"maxPlayers":20,"gameType":0}`
+
+func sigAsleepCard(protocol int, version string) string {
+	return fmt.Sprintf(`{"name":"Sleeping \"Survival\" - join to wake","protocol":%d,"version":%q,"level":"","players":0,"maxPlayers":0,"gameType":0}`, protocol, version)
+}
+
+// refreshAwake makes the fixture's server awake, has its BDS answer the card
+// request with status and body, and sends one card request through addr.
+func (f *sigFixture) refreshAwake(t *testing.T, addr string, status int, body string) {
+	t.Helper()
+	f.backend.setCard(status, body)
+	f.awake()
+	resp, _ := sigDo(t, addr, sigReq{method: http.MethodGet, uri: "/v1/join"})
+	require.NotNil(t, resp)
+	require.Equal(t, status, resp.StatusCode, "the card is forwarded with BDS's status")
+}
+
+func (f *sigFixture) asleepCard(t *testing.T, addr, uri string) string {
+	t.Helper()
+	f.asleep()
+	resp, body := sigDo(t, addr, sigReq{method: http.MethodGet, uri: uri})
+	require.NotNil(t, resp, uri)
+	require.Equal(t, http.StatusOK, resp.StatusCode, uri)
+	return body
+}
+
 func TestSignalSynthesizesTheAsleepCard(t *testing.T) {
 	f := newSigFixture(t)
 	f.asleep()
@@ -465,8 +505,9 @@ func TestSignalSynthesizesTheAsleepCard(t *testing.T) {
 	require.NotNil(t, resp)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
-	assert.JSONEq(t, `{"name":"Sleeping \"Survival\" - join to wake","version":"1.26.70","level":"","players":0,"maxPlayers":0,"gameType":0}`, body)
+	assert.JSONEq(t, sigCardNone, body, "a query with version alone is not a pair")
 	assert.Equal(t, 0, f.waker.count(), "the card never wakes")
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.metrics.AsleepCards.WithLabelValues("none")))
 
 	f.awake()
 	resp, body = sigDo(t, addr, sigReq{method: http.MethodGet})
@@ -484,43 +525,115 @@ func TestAsleepCardHasGuideFields(t *testing.T) {
 	require.NotNil(t, resp)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
-	assert.JSONEq(t, `{"name":"Sleeping \"Survival\" - join to wake","protocol":2235,"version":"1.26.70.20","level":"","players":0,"maxPlayers":0,"gameType":0}`, body)
+	assert.JSONEq(t, sigAsleepCard(2235, "1.26.70.20"), body)
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.metrics.AsleepCards.WithLabelValues("query")))
 }
 
-// Without a query, the asleep card carries the protocol and version of the
-// last card this router forwarded from a real BDS.
+// Without a query, the asleep card carries the pair from the last card this
+// router forwarded from the same server's BDS.
 func TestAsleepCardFallsBackToLastBDSCard(t *testing.T) {
 	f := newSigFixture(t)
-	f.backend.setCard(`{"dataVersion":7,"name":"awake","protocol":2259,"version":"26.70","level":"w","players":1,"maxPlayers":20,"gameType":0}`)
 	addr := f.serve(t, 19132)
-	resp, _ := sigDo(t, addr, sigReq{method: http.MethodGet, uri: "/v1/join"})
-	require.NotNil(t, resp)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-
-	f.asleep()
-	resp, body := sigDo(t, addr, sigReq{method: http.MethodGet, uri: "/v1/join"})
-	require.NotNil(t, resp)
-	assert.JSONEq(t, `{"name":"Sleeping \"Survival\" - join to wake","protocol":2259,"version":"26.70","level":"","players":0,"maxPlayers":0,"gameType":0}`, body)
+	f.refreshAwake(t, addr, http.StatusOK, sigBDSCard)
+	assert.JSONEq(t, sigAsleepCard(2259, "26.70"), f.asleepCard(t, addr, "/v1/join"))
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.metrics.AsleepCards.WithLabelValues("remembered")))
 }
 
-// No query and nothing forwarded yet: the card goes out without protocol and
-// version rather than with invented values. Query values that do not parse
-// (the query is untrusted) count as absent.
+// No valid query pair and nothing remembered: the card goes out without
+// protocol and version rather than with invented values. Query values that do
+// not parse (the query is untrusted) count as absent.
 func TestAsleepCardWithoutAnySource(t *testing.T) {
 	f := newSigFixture(t)
-	f.asleep()
 	addr := f.serve(t, 19132)
-	want := `{"name":"Sleeping \"Survival\" - join to wake","level":"","players":0,"maxPlayers":0,"gameType":0}`
-	for _, uri := range []string{
+	uris := []string{
 		"/v1/join",
-		"/v1/join?protocol=-1",
-		"/v1/join?protocol=12x&version=" + strings.Repeat("9", 33),
-		"/v1/join?protocol=99999999999999999999",
-	} {
-		resp, body := sigDo(t, addr, sigReq{method: http.MethodGet, uri: uri})
-		require.NotNil(t, resp, uri)
-		assert.JSONEq(t, want, body, uri)
+		"/v1/join?protocol=-1&version=1.26.70.20",
+		"/v1/join?protocol=12x&version=1.26.70.20",
+		"/v1/join?protocol=2235&version=" + strings.Repeat("9", 33),
+		"/v1/join?protocol=99999999999999999999&version=1.26.70.20",
+		"/v1/join?version=1.26.70.20",
+		"/v1/join?protocol=2235",
 	}
+	for _, uri := range uris {
+		assert.JSONEq(t, sigCardNone, f.asleepCard(t, addr, uri), uri)
+	}
+	assert.Equal(t, float64(len(uris)), testutil.ToFloat64(f.metrics.AsleepCards.WithLabelValues("none")))
+}
+
+// The client's own query pair wins over the remembered one.
+func TestAsleepCardQueryBeatsRememberedPair(t *testing.T) {
+	f := newSigFixture(t)
+	addr := f.serve(t, 19132)
+	f.refreshAwake(t, addr, http.StatusOK, sigBDSCard)
+	assert.JSONEq(t, sigAsleepCard(2235, "1.26.70.20"), f.asleepCard(t, addr, "/v1/join?version=1.26.70.20&protocol=2235"))
+}
+
+// Half a query pair is not mixed with the remembered pair: the remembered pair
+// is used whole.
+func TestAsleepCardFallsBackAsAPair(t *testing.T) {
+	f := newSigFixture(t)
+	addr := f.serve(t, 19132)
+	f.refreshAwake(t, addr, http.StatusOK, sigBDSCard)
+	for _, uri := range []string{"/v1/join?version=1.26.70.20", "/v1/join?protocol=2235", "/v1/join?protocol=x&version=1.26.70.20"} {
+		assert.JSONEq(t, sigAsleepCard(2259, "26.70"), f.asleepCard(t, addr, uri), uri)
+	}
+}
+
+// A pair is remembered only from a 2xx JSON card whose protocol and version
+// are both valid; any other answer leaves the remembered pair as it was.
+func TestAsleepCardRemembersOnlyAValidPair(t *testing.T) {
+	for name, c := range map[string]sigCard{
+		"404 with a full card":       {http.StatusNotFound, `{"protocol":2235,"version":"1.26.70.20"}`},
+		"empty 200 (BDS 1.26.52.3)":  {http.StatusOK, ""},
+		"null":                       {http.StatusOK, "null"},
+		"empty object":               {http.StatusOK, "{}"},
+		"no pair":                    {http.StatusOK, `{"name":"x","players":1}`},
+		"protocol only":              {http.StatusOK, `{"protocol":2235}`},
+		"negative protocol":          {http.StatusOK, `{"protocol":-1,"version":"1.26.70.20"}`},
+		"protocol over 2^31-1":       {http.StatusOK, `{"protocol":2147483648,"version":"1.26.70.20"}`},
+		"version over 32 bytes":      {http.StatusOK, `{"protocol":2235,"version":"` + strings.Repeat("9", 33) + `"}`},
+		"unmarshal error after pair": {http.StatusOK, `{"protocol":2235,"version":"1.26.70.20","version":7}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSigFixture(t)
+			addr := f.serve(t, 19132)
+			f.refreshAwake(t, addr, http.StatusOK, sigBDSCard)
+			f.refreshAwake(t, addr, c.status, c.body)
+			assert.JSONEq(t, sigAsleepCard(2259, "26.70"), f.asleepCard(t, addr, "/v1/join"))
+		})
+	}
+}
+
+// Server A's remembered pair never shows on server B's card: a customer's BDS
+// shapes only its own asleep card.
+func TestAsleepCardIsPerServer(t *testing.T) {
+	f := newSigFixture(t)
+	addr := f.serve(t, 19132)
+	f.refreshAwake(t, addr, http.StatusOK, sigBDSCard)
+	f.routes.Upsert("game/mc-b", []string{"b.uniz.host"}, Backend{ServerID: "server-b", Addr: f.backend.addr, AsleepMOTD: sigMOTD})
+	resp, body := sigDo(t, addr, sigReq{method: http.MethodGet, uri: "/v1/join", host: "b.uniz.host:19132"})
+	require.NotNil(t, resp)
+	assert.JSONEq(t, sigCardNone, body)
+}
+
+// A server whose route went away is forgotten, so the memory stays within the
+// route count.
+func TestAsleepCardForgetsARemovedServer(t *testing.T) {
+	f := newSigFixture(t)
+	var s *SignalServer
+	addr := f.serve(t, 19132, func(srv *SignalServer) { s = srv })
+	f.refreshAwake(t, addr, http.StatusOK, sigBDSCard)
+	f.routes.Remove(sigSvc)
+
+	pod := []netip.Addr{netip.MustParseAddr(sigPodIP)}
+	f.routes.Upsert("game/mc-b", []string{"b.uniz.host"}, Backend{ServerID: "server-b", Addr: f.backend.addr, PodIPs: pod, AsleepMOTD: sigMOTD})
+	resp, _ := sigDo(t, addr, sigReq{method: http.MethodGet, uri: "/v1/join", host: "b.uniz.host:19132"})
+	require.NotNil(t, resp)
+	s.lastCardsMu.Lock()
+	assert.Len(t, s.lastCards, 1, "only server-b is remembered")
+	s.lastCardsMu.Unlock()
+
+	assert.JSONEq(t, sigCardNone, f.asleepCard(t, addr, "/v1/join"), "a removed server's pair is gone when it comes back")
 }
 
 func TestSignalHoldsPostWhileWaking(t *testing.T) {

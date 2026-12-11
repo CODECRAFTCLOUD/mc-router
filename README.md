@@ -1099,6 +1099,10 @@ Every flag can also be set by its `NETHERNET_<NAME>` environment variable (the p
   - `bad_request`: the request could not be read; no response is sent.
   - `rate_limited`: refused by a `-signal-rate-*` limit before anything was read.
   - `tls_refused`: the SNI is not served; the client gets `handshake_failure`.
+- `nethernet_asleep_cards_total{source}` (counter): `asleep_card` answers, by where their `protocol` and `version` pair came from.
+  - `query`: the client's own `?protocol=&version=` (26.70+ clients).
+  - `remembered`: the last valid 2xx card this pod forwarded from the same server's BDS.
+  - `none`: neither; the card goes out without the two fields.
 - `nethernet_tls_handshakes_total{outcome}` (counter): TLS handshakes on the signaling port.
   - `ok`: the handshake completed.
   - `failed`: the handshake itself failed.

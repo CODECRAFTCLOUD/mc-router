@@ -21,6 +21,7 @@ type Metrics struct {
 	AnswerRetries     *prometheus.CounterVec // outcome (recovered, exhausted)
 	VerifyShadow      *prometheus.CounterVec // result (ok, refused, unavailable), bound
 	IdentityRefusals  *prometheus.CounterVec // reason (refusal* in identity.go)
+	AsleepCards       *prometheus.CounterVec // source (query, remembered, none)
 }
 
 func NewMetrics(reg prometheus.Registerer) *Metrics {
@@ -63,8 +64,12 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "nethernet_identity_refusals_total",
 			Help: "Joins refused by the identity check (a wake, or a join under a bot attack), by reason: missing, token_alg, token_sig, claims, cpk, fp_alg, fp_sig.",
 		}, []string{"reason"}),
+		AsleepCards: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "nethernet_asleep_cards_total",
+			Help: "Asleep cards the router answered itself, by where protocol and version came from: query (the client's own), remembered (this server's last BDS card on this pod), none (both left out).",
+		}, []string{"source"}),
 	}
-	reg.MustRegister(m.SignalingRequests, m.TLSHandshakes, m.WakeHolds, m.Sessions, m.UDPDropped, m.RegistryErrors, m.RegistryQueueFull, m.LookupsDropped, m.AnswerRetries, m.VerifyShadow, m.IdentityRefusals)
+	reg.MustRegister(m.SignalingRequests, m.TLSHandshakes, m.WakeHolds, m.Sessions, m.UDPDropped, m.RegistryErrors, m.RegistryQueueFull, m.LookupsDropped, m.AnswerRetries, m.VerifyShadow, m.IdentityRefusals, m.AsleepCards)
 	return m
 }
 
@@ -131,5 +136,11 @@ func (m *Metrics) identityRefused(reason string) {
 func (m *Metrics) answerRetry(outcome string) {
 	if m != nil {
 		m.AnswerRetries.WithLabelValues(outcome).Inc()
+	}
+}
+
+func (m *Metrics) asleepCard(source string) {
+	if m != nil {
+		m.AsleepCards.WithLabelValues(source).Inc()
 	}
 }

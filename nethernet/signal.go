@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -139,14 +140,14 @@ type SignalServer struct {
 	// answerRetry is the wait before the offer is forwarded again when the
 	// answer has no candidate at the pod address; tests shorten it.
 	answerRetry time.Duration
-	// lastCard is the protocol and version of the last card forwarded from a
-	// real BDS, the asleep card's fallback when the request carries none.
-	lastCardMu sync.Mutex
-	lastCard   cardVersion
+	// lastCards holds, per ServerID, the protocol and version pair of the last
+	// valid card forwarded from that server's own BDS: its asleep card's
+	// fallback. Kept within the route count by rememberCard.
+	lastCardsMu sync.Mutex
+	lastCards   map[string]cardVersion
 }
 
-// cardVersion is the protocol and version an asleep card carries; nil or ""
-// leaves the key out.
+// cardVersion is the protocol and version pair an asleep card carries.
 type cardVersion struct {
 	Protocol *int   `json:"protocol"`
 	Version  string `json:"version"`
@@ -154,25 +155,45 @@ type cardVersion struct {
 
 const maxCardVersion = 32 // bytes
 
-func (v cardVersion) valid() cardVersion {
-	if v.Protocol != nil && (*v.Protocol < 0 || *v.Protocol > 1<<31-1) {
-		v.Protocol = nil
-	}
-	if len(v.Version) > maxCardVersion {
-		v.Version = ""
-	}
-	return v
+// ok: both present, protocol a non-negative int32, version at most 32 bytes.
+func (v cardVersion) ok() bool {
+	return v.Protocol != nil && *v.Protocol >= 0 && *v.Protocol <= math.MaxInt32 &&
+		v.Version != "" && len(v.Version) <= maxCardVersion
 }
 
-// queryCardVersion reads ?protocol=&version= as 26.70+ clients send them; the
-// query is untrusted, so anything that does not parse counts as absent.
+// queryCardVersion reads ?protocol=&version= as 26.70+ clients send them. The
+// query is untrusted: callers use it only when ok().
 func queryCardVersion(q url.Values) cardVersion {
 	v := cardVersion{Version: q.Get("version")}
 	if p, err := strconv.ParseInt(q.Get("protocol"), 10, 32); err == nil {
 		n := int(p)
 		v.Protocol = &n
 	}
-	return v.valid()
+	return v
+}
+
+// rememberCard stores serverID's pair. When the map outgrows the route count,
+// servers that no longer have a route are dropped.
+func (s *SignalServer) rememberCard(serverID string, v cardVersion) {
+	s.lastCardsMu.Lock()
+	defer s.lastCardsMu.Unlock()
+	if s.lastCards == nil {
+		s.lastCards = map[string]cardVersion{}
+	}
+	s.lastCards[serverID] = v
+	if len(s.lastCards) > s.o.Routes.count() {
+		for id := range s.lastCards {
+			if !s.o.Routes.hasServer(id) {
+				delete(s.lastCards, id)
+			}
+		}
+	}
+}
+
+func (s *SignalServer) rememberedCard(serverID string) cardVersion {
+	s.lastCardsMu.Lock()
+	defer s.lastCardsMu.Unlock()
+	return s.lastCards[serverID]
 }
 
 func NewSignalServer(o SignalOptions) *SignalServer {
@@ -476,24 +497,22 @@ func (j *join) card(ctx context.Context, req *http.Request, b Backend) {
 			return
 		}
 		var bds cardVersion
-		if resp.StatusCode/100 == 2 && json.Unmarshal(body, &bds) == nil {
-			j.s.lastCardMu.Lock()
-			j.s.lastCard = bds.valid()
-			j.s.lastCardMu.Unlock()
+		if resp.StatusCode/100 == 2 && json.Unmarshal(body, &bds) == nil && bds.ok() && b.ServerID != "" {
+			j.s.rememberCard(b.ServerID, bds)
 		}
 		j.reply(resp.StatusCode, resp.Header, body, "forwarded")
 		return
 	}
-	v := queryCardVersion(req.URL.Query())
-	j.s.lastCardMu.Lock()
-	last := j.s.lastCard
-	j.s.lastCardMu.Unlock()
-	if v.Protocol == nil {
-		v.Protocol = last.Protocol
+	// The pair comes whole from one source: the client's query, else this
+	// server's remembered BDS card, else it is left out.
+	v, source := queryCardVersion(req.URL.Query()), "query"
+	if !v.ok() {
+		v, source = j.s.rememberedCard(b.ServerID), "remembered"
+		if !v.ok() {
+			v, source = cardVersion{}, "none"
+		}
 	}
-	if v.Version == "" {
-		v.Version = last.Version
-	}
+	j.s.o.Metrics.asleepCard(source)
 	// The seven fields of Mojang's NetherNet Onboarding Guide §4, in its order;
 	// gameType 0 is Survival.
 	card, _ := json.Marshal(struct {
