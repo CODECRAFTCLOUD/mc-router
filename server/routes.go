@@ -41,6 +41,9 @@ type RoutesHandler interface {
 	// sources (uniz fork; the uniz.host/knownGoodMint annotation), out of band
 	// from CreateMapping like SetWakeConfig.
 	SetKnownGoodMint(serverAddress string, mint bool)
+	// SetMOTDComponents attaches the JSON component forms of the asleep and
+	// loading MOTDs (uniz fork), out of band from CreateMapping like SetWakeConfig.
+	SetMOTDComponents(serverAddress string, asleepComponent string, loadingComponent string)
 	// RemoveMapping requests that the serverAddress be removed from routes.
 	// Returns true if the route existed.
 	RemoveMapping(serverAddress string) bool
@@ -73,6 +76,10 @@ type IRoutes interface {
 	GetDefaultRoute() (string, ScalingTarget, WakerFunc, SleeperFunc)
 	GetAsleepMOTD(serverAddress string) string
 	GetLoadingMOTD(serverAddress string) string
+	// GetAsleepMOTDComponent / GetLoadingMOTDComponent return the JSON component
+	// form of the route's MOTD ("" = none), served only to protocol >= 735.
+	GetAsleepMOTDComponent(serverAddress string) string
+	GetLoadingMOTDComponent(serverAddress string) string
 	// GetWakeMessage / GetWakeAllowlist expose the per-server wake-ux config
 	// (uniz fork) to the connector.
 	GetWakeMessage(serverAddress string) string
@@ -108,11 +115,14 @@ func NewRoutes(ctx context.Context) IRoutes {
 }
 
 type mapping struct {
-	backend           string
-	waker             WakerFunc
-	sleeper           SleeperFunc
-	asleepMOTD        string
-	loadingMOTD       string
+	backend     string
+	waker       WakerFunc
+	sleeper     SleeperFunc
+	asleepMOTD  string
+	loadingMOTD string
+	// JSON component forms of the two MOTDs (uniz fork), set by SetMOTDComponents.
+	asleepComponent   string
+	loadingComponent  string
 	scalingTarget     ScalingTarget // The endpoint to scale (may differ from backend when using proxy)
 	countdownDeadline time.Time
 	// wake-ux (uniz fork): per-server kick-on-wake message + the usernames
@@ -278,6 +288,52 @@ func (r *routesImpl) GetLoadingMOTD(serverAddress string) string {
 		return formatMOTD(m.loadingMOTD, m.countdownDeadline)
 	}
 	return ""
+}
+
+// motdMapping returns the default route for "" and the mapping otherwise.
+func (r *routesImpl) motdMapping(serverAddress string) (mapping, bool) {
+	if serverAddress == "" {
+		if r.defaultRoute == nil {
+			return mapping{}, false
+		}
+		return *r.defaultRoute, true
+	}
+	m, ok := r.mappings[strings.ToLower(serverAddress)]
+	return m, ok
+}
+
+func (r *routesImpl) GetAsleepMOTDComponent(serverAddress string) string {
+	r.RLock()
+	defer r.RUnlock()
+	m, _ := r.motdMapping(serverAddress)
+	return m.asleepComponent
+}
+
+func (r *routesImpl) GetLoadingMOTDComponent(serverAddress string) string {
+	r.RLock()
+	defer r.RUnlock()
+	m, _ := r.motdMapping(serverAddress)
+	return m.loadingComponent
+}
+
+// SetMOTDComponents attaches the MOTD components to an existing mapping (or the
+// default route for ""); the k8s watcher calls it right after Create/UpdateMapping.
+func (r *routesImpl) SetMOTDComponents(serverAddress string, asleepComponent string, loadingComponent string) {
+	r.Lock()
+	defer r.Unlock()
+	if serverAddress == "" {
+		if r.defaultRoute != nil {
+			r.defaultRoute.asleepComponent = asleepComponent
+			r.defaultRoute.loadingComponent = loadingComponent
+		}
+		return
+	}
+	serverAddress = strings.ToLower(serverAddress)
+	if m, ok := r.mappings[serverAddress]; ok {
+		m.asleepComponent = asleepComponent
+		m.loadingComponent = loadingComponent
+		r.mappings[serverAddress] = m
+	}
 }
 
 func (r *routesImpl) GetWakeMessage(serverAddress string) string {

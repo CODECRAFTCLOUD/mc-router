@@ -504,13 +504,23 @@ func (c *Connector) HandleConnection(frontendConn net.Conn) {
 // serveStatus writes a predefined status JSON and optionally handles ping/pong
 func (c *Connector) serveStatus(frontendConn net.Conn, reader *bufio.Reader, serverAddress string, clientProtocol int, wakeable bool) {
 	motd := ""
-	if c.isWakeInProgress(serverAddress) {
+	loading := c.isWakeInProgress(serverAddress)
+	if loading {
 		motd = c.getLoadingMOTD(serverAddress, wakeable)
 	} else {
 		motd = c.getAsleepMOTD(serverAddress, wakeable)
 	}
 	if motd == "" {
 		return
+	}
+	description := map[string]interface{}{"text": motd}
+	if clientProtocol >= minHexColorProtocol {
+		if component := c.motdComponent(serverAddress, loading); component != "" {
+			var parsed map[string]interface{}
+			if json.Unmarshal([]byte(component), &parsed) == nil {
+				description = parsed
+			}
+		}
 	}
 
 	// Consume Status Request (0x00) if present; some clients may send Ping (0x01) directly
@@ -544,7 +554,7 @@ func (c *Connector) serveStatus(frontendConn net.Conn, reader *bufio.Reader, ser
 	status.Version.Protocol = viProto
 	status.Players.Max = 1
 	status.Players.Online = 0
-	status.Description = map[string]interface{}{"text": motd}
+	status.Description = description
 
 	// Write Status Response
 	_ = frontendConn.SetWriteDeadline(time.Now().Add(handshakeTimeout))
@@ -1204,6 +1214,28 @@ func (c *Connector) getLoadingMOTD(serverAddress string, wakeable bool) string {
 		return c.getAsleepMOTD(serverAddress, wakeable)
 	}
 	return motd
+}
+
+// minHexColorProtocol is 1.16, the first protocol whose text components take
+// "#rrggbb" colours; older clients get the plain § MOTD.
+const minHexColorProtocol = 735
+
+// motdComponent returns the component paired with the plain MOTD that
+// getLoadingMOTD / getAsleepMOTD served: a route's component only goes out
+// with that route's own plain text, never with a router-level fallback.
+func (c *Connector) motdComponent(serverAddress string, loading bool) string {
+	if loading {
+		if c.routes.GetLoadingMOTD(serverAddress) != "" {
+			return c.routes.GetLoadingMOTDComponent(serverAddress)
+		}
+		if c.loadingMOTD != "" {
+			return ""
+		}
+	}
+	if c.routes.GetAsleepMOTD(serverAddress) != "" {
+		return c.routes.GetAsleepMOTDComponent(serverAddress)
+	}
+	return ""
 }
 
 // getVersionInfo falls back to client protocol and a derived name but in future

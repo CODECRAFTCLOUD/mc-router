@@ -432,6 +432,20 @@ func (m *MockRoutes) GetLoadingMOTD(serverAddress string) string {
 	return args.String(0)
 }
 
+func (m *MockRoutes) GetAsleepMOTDComponent(serverAddress string) string {
+	args := m.MethodCalled("GetAsleepMOTDComponent", serverAddress)
+	return args.String(0)
+}
+
+func (m *MockRoutes) GetLoadingMOTDComponent(serverAddress string) string {
+	args := m.MethodCalled("GetLoadingMOTDComponent", serverAddress)
+	return args.String(0)
+}
+
+func (m *MockRoutes) SetMOTDComponents(serverAddress string, asleepComponent string, loadingComponent string) {
+	m.MethodCalled("SetMOTDComponents", serverAddress, asleepComponent, loadingComponent)
+}
+
 func (m *MockRoutes) GetWakeMessage(serverAddress string) string {
 	args := m.MethodCalled("GetWakeMessage", serverAddress)
 	return args.String(0)

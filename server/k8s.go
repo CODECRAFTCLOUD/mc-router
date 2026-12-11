@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"strconv"
@@ -32,6 +33,10 @@ const (
 	AnnotationAutoScaleAsleepMOTD  = "mc-router.itzg.me/autoScaleAsleepMOTD"
 	AnnotationAutoScaleLoadingMOTD = "mc-router.itzg.me/autoScaleLoadingMOTD"
 	AnnotationAutoScaleWaitTimeout = "mc-router.itzg.me/autoScaleWaitTimeout"
+	// uniz fork: the JSON text component form of the asleep / loading MOTD, served
+	// to 1.16+ clients in place of the plain annotation ("" or absent = none).
+	AnnotationAutoScaleAsleepMOTDComponent  = "mc-router.itzg.me/autoScaleAsleepMOTDComponent"
+	AnnotationAutoScaleLoadingMOTDComponent = "mc-router.itzg.me/autoScaleLoadingMOTDComponent"
 	// wake-ux (uniz fork): per-server kick-on-wake message + wake allowlist.
 	AnnotationWakeMessage          = "mc-router.itzg.me/wakeMessage"
 	AnnotationAutoScaleUpAllowList = "mc-router.itzg.me/autoScaleUpAllowList"
@@ -243,6 +248,7 @@ func (w *K8sWatcher) handleUpdate(oldObj any, newObj any) {
 		} else {
 			w.routesHandler.SetDefaultRoute(newRS.containerEndpoint, newRS.scalingTarget, newRS.autoScaleUp, newRS.autoScaleDown, newRS.autoScaleAsleepMOTD, newRS.autoScaleLoadingMOTD)
 		}
+		w.routesHandler.SetMOTDComponents(newRS.externalServiceName, newRS.asleepMOTDComponent, newRS.loadingMOTDComponent)
 	}
 }
 
@@ -276,6 +282,7 @@ func (w *K8sWatcher) handleAdd(obj any) {
 			} else {
 				w.routesHandler.SetDefaultRoute(routableService.containerEndpoint, routableService.scalingTarget, routableService.autoScaleUp, routableService.autoScaleDown, routableService.autoScaleAsleepMOTD, routableService.autoScaleLoadingMOTD)
 			}
+			w.routesHandler.SetMOTDComponents(routableService.externalServiceName, routableService.asleepMOTDComponent, routableService.loadingMOTDComponent)
 		}
 	}
 }
@@ -288,6 +295,8 @@ type routableService struct {
 	autoScaleDown        SleeperFunc
 	autoScaleAsleepMOTD  string
 	autoScaleLoadingMOTD string
+	asleepMOTDComponent  string
+	loadingMOTDComponent string
 	wakeMessage          string
 	wakeAllowlist        []string
 	knownGoodMint        bool
@@ -396,11 +405,29 @@ func (w *K8sWatcher) buildDetails(service *core.Service, externalServiceName str
 		autoScaleDown:        w.buildScaleFunction(service, 1, 0),
 		autoScaleAsleepMOTD:  autoScaleAsleepMOTD,
 		autoScaleLoadingMOTD: autoScaleLoadingMOTD,
+		asleepMOTDComponent:  motdComponent(service, AnnotationAutoScaleAsleepMOTDComponent),
+		loadingMOTDComponent: motdComponent(service, AnnotationAutoScaleLoadingMOTDComponent),
 		wakeMessage:          wakeMessage,
 		wakeAllowlist:        wakeAllowlist,
 		knownGoodMint:        service.Annotations[AnnotationKnownGoodMint] == "true",
 	}
 	return rs
+}
+
+// motdComponent returns the component annotation when it is a JSON object, the
+// only form a status description takes; anything else is treated as absent.
+func motdComponent(service *core.Service, annotation string) string {
+	v := service.Annotations[annotation]
+	if v == "" {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(v), &obj); err != nil {
+		logrus.WithError(err).WithField("service", service.Name).WithField("annotation", annotation).
+			Warn("Invalid MOTD component annotation, serving the plain MOTD")
+		return ""
+	}
+	return v
 }
 
 func buildK8sWaker(endpoint string, scaleUp SleeperFunc, waitTimeout time.Duration) WakerFunc {
