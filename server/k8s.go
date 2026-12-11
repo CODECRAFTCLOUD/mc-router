@@ -432,7 +432,7 @@ func motdComponent(service *core.Service, annotation string, plain string) strin
 	}
 	if text, _ := plainChat(v); text != stripCodes(plain) {
 		logrus.WithField("service", service.Name).WithField("annotation", annotation).
-			Debug("MOTD component does not match the plain MOTD, serving the plain MOTD")
+			Info("MOTD component does not match the plain MOTD, serving the plain MOTD")
 		return ""
 	}
 	return v

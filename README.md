@@ -23,16 +23,31 @@ zero.
 
 - The player is kicked straight away with a message telling them to rejoin in a moment. Upstream holds the connection
   open instead.
-  - The message comes from the Service annotation `mc-router.itzg.me/wakeMessage`, or the built-in Thai default.
+  - The message comes from the Service annotation `mc-router.itzg.me/wakeMessage`, sent exactly as stored. Without
+    it, the router sends its styled uniz wake kick (see "Styled MOTDs and kicks" below).
   - While the backend boots, the router serves the loading MOTD.
 - `mc-router.itzg.me/autoScaleUpAllowList` is a comma-separated list of player names that may wake the server, matched
   exactly.
   - The list is looked up by the hostname routing resolved, so a handshake address with different case, a trailing dot
     or a Forge `\0FML…\0` suffix still meets it.
-  - A player not on the list is kicked without waking the server.
+  - A player not on the list is kicked without waking the server, with the styled uniz deny kick.
   - Without the annotation, upstream's `-auto-scale-allow-deny` rules apply.
 - A server that cannot be woken still answers status pings with its asleep MOTD.
 - The wake path no longer panics on a route that has no down-scaler.
+
+**Styled MOTDs and kicks** (`server/style.go`, `Connector.motdComponent`):
+
+- Two more Service annotations hold the JSON text component form of the MOTDs:
+  `mc-router.itzg.me/autoScaleAsleepMOTDComponent` and `mc-router.itzg.me/autoScaleLoadingMOTDComponent`.
+- The split is at protocol 735 (1.16, `minHexColorProtocol`). A 1.16+ client gets the component, which may use
+  `#rrggbb` colours. An older client gets the plain annotation as legacy `§` text, and the pre-1.7 legacy ping always
+  gets the plain text.
+- Pair rule: a component is used only when its text equals the plain annotation of the same Service with the `§` codes
+  stripped. Otherwise the router logs it at info and serves the plain text. So a hand edit of the plain annotation
+  silently turns the component off, and a component is never served beside the global `-auto-scale-*-motd` fallback.
+- The wake, deny and bot-attack kicks are styled uniz messages (banner, then Thai and English lines), each in two forms
+  by the same protocol split: hex gradients for 1.16+, fixed named colours below. Only the wake kick can be replaced,
+  by the `wakeMessage` annotation.
 
 **Connection limits:**
 
@@ -682,6 +697,8 @@ metadata:
 To override the MOTD shown when the server is scaled down or scaling up, you can use the following annotations on the `Service object`:
 - `mc-router.itzg.me/autoScaleAsleepMOTD`
 - `mc-router.itzg.me/autoScaleLoadingMOTD`
+- `mc-router.itzg.me/autoScaleAsleepMOTDComponent` and `mc-router.itzg.me/autoScaleLoadingMOTDComponent` (uniz fork):
+  the JSON text component form, served to 1.16+ clients only when its text equals the plain MOTD without `§` codes
 
 You can also customize how long the router will wait for a scaling backend to become reachable (default: 60s):
 - `mc-router.itzg.me/autoScaleWaitTimeout` (e.g. `2m`, `30s`). Note: Since the Minecraft Java client has a strict connection timeout of 30 seconds, configuring this value above 30s is not recommended for player join connections.

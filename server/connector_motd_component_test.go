@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/itzg/mc-router/mcproto"
+	"github.com/sirupsen/logrus"
 	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -185,6 +186,9 @@ func TestK8s_updateAddsMotdComponent(t *testing.T) {
 // A component left beside a different plain text (an API without the component
 // writer patched only the plain key) is stale: the plain text wins.
 func TestK8s_staleMotdComponentIgnored(t *testing.T) {
+	hook := logrustest.NewGlobal()
+	defer hook.Reset()
+
 	routes := NewRoutes(t.Context())
 	w := &K8sWatcher{routesHandler: routes}
 	svc := componentService(t, testComponent, testLoadingComponent)
@@ -193,6 +197,16 @@ func TestK8s_staleMotdComponentIgnored(t *testing.T) {
 	assert.Equal(t, "", routes.GetAsleepMOTDComponent("mc.example.com"))
 	assert.Equal(t, testLoadingComponent, routes.GetLoadingMOTDComponent("mc.example.com"), "the genuine loading pair is kept")
 	assert.Equal(t, map[string]any{"text": "§dmy own server"}, statusDescriptionOn(t, routes, 767, false, ""))
+
+	// The rejection is the only sign the API and the router disagree on the pair, so prod (info) must see it.
+	rejected := 0
+	for _, e := range hook.AllEntries() {
+		if e.Level == logrus.InfoLevel && e.Data["annotation"] == AnnotationAutoScaleAsleepMOTDComponent &&
+			e.Data["service"] == svc.Name {
+			rejected++
+		}
+	}
+	assert.Equal(t, 1, rejected)
 }
 
 func TestInvalidComponentFallsBack(t *testing.T) {
