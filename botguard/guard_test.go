@@ -3,6 +3,7 @@ package botguard
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"strconv"
 	"sync"
 	"testing"
@@ -1041,4 +1042,213 @@ func TestModeVerdictsRegisteredOnJavaOnly(t *testing.T) {
 	assert.NotEmpty(t, series(t, j.reg, "mc_router_mode_verdicts_total"))
 	n.g.ObserveMode("s1", ModeOffline) // a no-op, not a panic
 	assert.Empty(t, series(t, n.reg, "nethernet_mode_verdicts_total"))
+}
+
+// src is the i-th distinct unknown source of a test.
+func src(i int) string { return fmt.Sprintf("198.51.%d.%d", i/256%256, i%256) }
+
+// tableGuard is a guard on the spec's profile defaults with gid warmed up.
+func tableGuard(t *testing.T) (*guardFixture, *miniredis.Miniredis) {
+	f, mr := newGuard(t)
+	f.useSettings(tableSettings)
+	f.warm(t, gid)
+	require.Equal(t, 0, f.g.servers[gid].det.minute.warm, "the minute rule is warm too")
+	return f, mr
+}
+
+func TestInSecondTriggerAtFourthSource(t *testing.T) {
+	f, _ := tableGuard(t)
+	for i := range 3 {
+		f.g.Attempt(gid, src(i), false)
+	}
+	assert.False(t, f.g.UnderAttack(gid))
+	f.g.Attempt(gid, src(3), false)
+	assert.True(t, f.g.UnderAttack(gid), "the 4th source starts it, before any tick")
+	assertGauge(t, 1, f.m.attackActive.WithLabelValues(gid, "false"))
+	assert.Equal(t, f.clk.now(), f.g.servers[gid].det.since)
+}
+
+func TestInSecondTriggerJavaOnlineAtSixth(t *testing.T) {
+	f, mr := newGuard(t)
+	f.useSettings(tableSettings)
+	f.g.Track(gid)
+	require.NoError(t, mr.Set("mode:"+gid, "online"))
+	f.g.poll(t.Context())
+	f.warm(t, gid)
+	require.Equal(t, JavaOnline, f.g.ProfileOf(gid))
+	for i := range 5 {
+		f.g.Attempt(gid, src(i), false)
+	}
+	assert.False(t, f.g.UnderAttack(gid))
+	f.g.Attempt(gid, src(5), false)
+	assert.True(t, f.g.UnderAttack(gid))
+}
+
+func TestInSecondTriggerSetsStartedDown(t *testing.T) {
+	f, mr := tableGuard(t)
+	mr.SetError("LOADING")
+	f.g.save(t.Context()) // a second with only failed calls: the store is down
+	f.second(t)
+	f.flood(gid, 4)
+	require.True(t, f.g.UnderAttack(gid))
+	assertGauge(t, 1, f.m.attackStartedStoreDown.WithLabelValues(gid))
+}
+
+// #1923: on the old settings shape the in-second trigger starts attacks on
+// exactly the seconds the end-of-second step alone would.
+func TestInSecondTriggerMatchesEndOfSecond(t *testing.T) {
+	r := rand.New(rand.NewPCG(1923, 1))
+	xs := make([]int, 2000)
+	for i := range xs {
+		xs[i] = r.IntN(4)
+		if r.IntN(40) == 0 { // a burst, often right at the threshold (about 8 on these baselines)
+			xs[i] = 4 + r.IntN(10)
+		}
+	}
+
+	f, _ := newGuard(t) // stage1: the legacy profile
+	f.warm(t, gid)
+	var withTrigger []int
+	for i, x := range xs {
+		was := f.g.UnderAttack(gid)
+		for j := range x {
+			f.g.Attempt(gid, src(j), false)
+		}
+		f.second(t)
+		if !was && f.g.UnderAttack(gid) {
+			withTrigger = append(withTrigger, i)
+		}
+	}
+
+	d, now := newDetector(), t0
+	for range warmupSeconds {
+		now = now.Add(time.Second)
+		d.step(0, 0, legacyProfile, now)
+	}
+	var endOfSecond []int
+	for i, x := range xs {
+		was := d.attack
+		now = now.Add(time.Second)
+		d.step(float64(x), 0, legacyProfile, now)
+		if !was && d.attack {
+			endOfSecond = append(endOfSecond, i)
+		}
+	}
+	require.GreaterOrEqual(t, len(endOfSecond), 3, "the seeded counts must start several attacks")
+	assert.Equal(t, endOfSecond, withTrigger)
+}
+
+func TestMinuteRuleCatchesDrip(t *testing.T) {
+	f, _ := tableGuard(t)
+	n := 0
+	for i := 0; i < 60 && !f.g.UnderAttack(gid); i++ {
+		if i%5 == 0 {
+			f.g.Attempt(gid, src(n), false)
+			n++
+		}
+		if !f.g.UnderAttack(gid) {
+			f.second(t)
+		}
+	}
+	assert.True(t, f.g.UnderAttack(gid))
+	assert.Equal(t, 11, n, "the 11th distinct source within 60 s starts it")
+
+	f, _ = newGuard(t)
+	off := tableSettings
+	off.JavaOffline.MinuteFloor = 0
+	f.useSettings(off)
+	f.warm(t, gid)
+	for i := range 600 {
+		if i%5 == 0 {
+			f.g.Attempt(gid, src(i), false)
+		}
+		f.second(t)
+		require.False(t, f.g.UnderAttack(gid), "MinuteFloor 0: the per-minute rule is off (second %d)", i)
+	}
+}
+
+func TestQuietNeedsBothRules(t *testing.T) {
+	f, _ := tableGuard(t)
+	f.flood(gid, 20)
+	require.True(t, f.g.UnderAttack(gid))
+	f.second(t) // the burst second
+	// the burst stays in the minute window through the 60th tick after it,
+	// then 600 quiet seconds end the attack
+	for k := 2; k < 660; k++ {
+		f.second(t)
+		require.True(t, f.g.UnderAttack(gid), "tick %d after the burst", k)
+	}
+	f.second(t)
+	assert.False(t, f.g.UnderAttack(gid), "ended 600 s after both rules went quiet")
+}
+
+func TestWarmupBlocksInSecondTrigger(t *testing.T) {
+	f, _ := newGuard(t)
+	f.useSettings(tableSettings)
+	f.g.Attempt(gid, "203.0.113.1", true)
+	f.second(t) // past the restore read, in warm-up
+	f.flood(gid, 50)
+	assert.False(t, f.g.UnderAttack(gid))
+	f.second(t)
+	assert.False(t, f.g.UnderAttack(gid))
+}
+
+// Review Focus 4: a state saved before the per-minute rule existed restores
+// the per-second baselines at once; the per-minute rule warms up on its own.
+func TestRestoreOldStateWarmsMinuteRuleOnly(t *testing.T) {
+	mr := miniredis.RunT(t)
+	saved := t0.UnixMilli()
+	require.NoError(t, mr.Set("state:mc-router:node-a:"+gid, fmt.Sprintf(
+		`{"fm":1,"fv":1,"sm":1,"sv":1,"attack":false,"since":%d,"clear":0,"saved":%d,"startedDown":false}`, saved, saved)))
+	f := newGuardOn(t, mr, "node-a", t0.Add(5*time.Second), false)
+	f.useSettings(tableSettings)
+	f.g.Attempt(gid, "203.0.113.1", true)
+	f.second(t)
+	d := f.g.servers[gid].det
+	require.Equal(t, 0, d.warm, "the per-second rule is live at once")
+	require.Positive(t, d.minute.warm, "the per-minute rule warms up")
+
+	n := 0
+	drip := func(i int) { // 30 sources a minute, never more than one a second
+		if i%2 == 0 {
+			f.g.Attempt(gid, src(n), false)
+			n++
+		}
+	}
+	for i := 2; i <= warmupSeconds; i++ {
+		drip(i)
+		require.False(t, f.g.UnderAttack(gid), "second %d of the minute warm-up", i)
+		f.second(t)
+	}
+	for i := warmupSeconds + 1; i <= warmupSeconds+5 && !f.g.UnderAttack(gid); i++ {
+		drip(i)
+		f.second(t)
+	}
+	assert.True(t, f.g.UnderAttack(gid), "after its warm-up the per-minute rule triggers")
+}
+
+func TestClearRebuildsMinuteBaselines(t *testing.T) {
+	f, mr := tableGuard(t)
+	n := 0
+	drip := func(i int) { // 15 sources a minute
+		if i%4 == 0 {
+			f.g.Attempt(gid, src(n), false)
+			n++
+		}
+		f.second(t)
+	}
+	for i := range 60 + clearWindowSeconds {
+		drip(i)
+	}
+	require.True(t, f.g.UnderAttack(gid), "15 a minute is over the javaOffline per-minute floor")
+	setClear(t, mr, gid, f.clk.now())
+	f.g.poll(t.Context())
+	d := f.g.servers[gid].det
+	require.False(t, f.g.UnderAttack(gid))
+	assert.InDelta(t, 15, d.minute.fast.mean, 0.5)
+	assert.InDelta(t, 15, d.minute.slow.mean, 0.5)
+	for i := range 60 {
+		drip(i)
+		require.False(t, f.g.UnderAttack(gid), "a following minute of 15 (second %d)", i)
+	}
 }

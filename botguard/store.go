@@ -73,6 +73,12 @@ func (s *Store) takeCalls() (answered, failed int64) {
 	return s.answered.Swap(0), s.failed.Swap(0)
 }
 
+// callsSoFar returns the calls answered and failed since the last take, and
+// keeps them.
+func (s *Store) callsSoFar() (answered, failed int64) {
+	return s.answered.Load(), s.failed.Load()
+}
+
 // done records a call's outcome: redis.Nil is an answer; a cancelled caller
 // (the client hung up) is neither, since the store did nothing wrong; anything
 // else, a missed budget (DeadlineExceeded) included, counts as an error and

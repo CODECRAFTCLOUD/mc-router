@@ -11,7 +11,10 @@ import (
 
 var t0 = time.Unix(1_800_000_000, 0)
 
-// stepper drives one detector second by second with the stage-1 k and floor.
+// legacyProfile is the stage-1 k and floor as the old settings shape maps them.
+var legacyProfile = stage1.JavaOffline
+
+// stepper drives one detector second by second with the legacy profile.
 type stepper struct {
 	d   *detector
 	now time.Time
@@ -21,7 +24,7 @@ func newStepper() *stepper { return &stepper{d: newDetector(), now: t0} }
 
 func (s *stepper) step(x float64) bool {
 	s.now = s.now.Add(time.Second)
-	flagged, _ := s.d.step(x, defaultK, defaultFloor, s.now)
+	flagged, _ := s.d.step(x, 0, legacyProfile, s.now)
 	return flagged
 }
 
@@ -49,7 +52,7 @@ func TestDetectorQuietServerFlagsAtFloorPlusOne(t *testing.T) {
 func TestDetectorScoreIsTheLargerZ(t *testing.T) {
 	s := warmStepper(0)
 	s.now = s.now.Add(time.Second)
-	_, score := s.d.step(6, defaultK, defaultFloor, s.now)
+	_, score := s.d.step(6, 0, legacyProfile, s.now)
 	assert.InDelta(t, 12, score, 1e-9) // (6-0)/0.5
 }
 
@@ -138,9 +141,11 @@ func TestDetectorFastSigmaNeverBelowSlow(t *testing.T) {
 	assert.Equal(t, 2.0, sf, "fast σ raised to the slow σ")
 	assert.Equal(t, 2.0, ss)
 	// threshold 0 + 6·2 = 12 on both baselines; with σf = 0.5 the fast one would flag at 4
-	flagged, _ := d.step(12, defaultK, 0, t0)
+	floor0 := legacyProfile
+	floor0.Floor = 0
+	flagged, _ := d.step(12, 0, floor0, t0)
 	assert.False(t, flagged)
-	flagged, _ = d.step(13, defaultK, 0, t0)
+	flagged, _ = d.step(13, 0, floor0, t0)
 	assert.True(t, flagged)
 
 	d = newDetector()
@@ -165,7 +170,7 @@ func seeded(fast, slow ewma, attack bool) *detector {
 func TestDetectorFreezesBaselinesUnderAttack(t *testing.T) {
 	d := seeded(ewma{8, 1}, ewma{8, 1}, true)
 	for range 100 {
-		d.step(30, defaultK, defaultFloor, t0)
+		d.step(30, 0, legacyProfile, t0)
 	}
 	assert.True(t, d.attack)
 	assert.Equal(t, ewma{8, 1}, d.fast)
@@ -187,7 +192,7 @@ func TestDetectorQuietRule(t *testing.T) {
 	for _, c := range cases {
 		d := seeded(c.fast, c.slow, true)
 		for range attackEndQuietSeconds {
-			d.step(c.x, defaultK, defaultFloor, t0)
+			d.step(c.x, 0, legacyProfile, t0)
 		}
 		assert.Equal(t, !c.ends, d.attack, c.name)
 	}
@@ -196,7 +201,7 @@ func TestDetectorQuietRule(t *testing.T) {
 func TestDetectorFastBaselineAloneFlags(t *testing.T) {
 	// slow (10, σ2): threshold 22; fast (0, σf raised to 2): threshold 12
 	d := seeded(ewma{0, 0}, ewma{10, 4}, false)
-	flagged, _ := d.step(15, defaultK, defaultFloor, t0)
+	flagged, _ := d.step(15, 0, legacyProfile, t0)
 	assert.True(t, flagged, "a sudden flood the slow baseline misses")
 	assert.True(t, d.attack)
 }
@@ -205,8 +210,33 @@ func TestDetectorClearWithoutWindowZeroesBaselines(t *testing.T) {
 	d := seeded(ewma{4, 9}, ewma{4, 9}, true)
 	d.clear()
 	for range warmupSeconds {
-		d.step(50, defaultK, defaultFloor, t0)
+		d.step(50, 0, legacyProfile, t0)
 	}
 	assert.Equal(t, ewma{}, d.fast, "no second kept: (0,0)")
 	assert.Equal(t, ewma{}, d.slow)
+}
+
+func TestAttackEndsAfterQuietSeconds(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		p    Profile
+	}{{"javaOffline", tableSettings.JavaOffline}, {"legacy", legacyProfile}} {
+		d := newDetector()
+		now := t0
+		step := func(x float64) {
+			now = now.Add(time.Second)
+			d.step(x, 0, c.p, now)
+		}
+		for range warmupSeconds {
+			step(0)
+		}
+		step(20)
+		require.True(t, d.attack, c.name)
+		for range c.p.QuietSeconds - 1 {
+			step(0)
+		}
+		assert.True(t, d.attack, "%s: %d quiet seconds", c.name, c.p.QuietSeconds-1)
+		step(0)
+		assert.False(t, d.attack, "%s: ended after %d", c.name, c.p.QuietSeconds)
+	}
 }

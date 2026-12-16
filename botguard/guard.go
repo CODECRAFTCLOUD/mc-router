@@ -69,11 +69,19 @@ type savedState struct {
 	Saved  int64   `json:"saved"`
 	// StartedDown is the episode's bot_attack_started_store_down flag.
 	StartedDown bool `json:"startedDown"`
+	// The per-minute baselines, present when M; a state saved before they
+	// existed (or during their warm-up) restores with their warm-up.
+	MFM float64 `json:"mfm"`
+	MFV float64 `json:"mfv"`
+	MSM float64 `json:"msm"`
+	MSV float64 `json:"msv"`
+	M   bool    `json:"m"`
 }
 
 type server struct {
 	det         *detector
 	cur         map[string]struct{} // distinct unknown sources this second
+	minute      map[string]int64    // distinct unknown sources of the last 60 s, with the unix second last seen
 	pending     bool                // saved state not read yet
 	cleared     int64               // last admin-clear stamp applied
 	downLabel   string              // store_down label of the live bot_attack_active series
@@ -185,8 +193,25 @@ func (g *Guard) Attempt(serverID, source string, known bool) {
 		g.m.JoinAttempts.WithLabelValues(serverID, kind).Inc()
 	}
 	sv := g.serverLocked(serverID)
-	if !known {
-		sv.cur[source] = struct{}{}
+	if known {
+		return
+	}
+	now := g.cfg.Now()
+	sv.minute[source] = now.Unix()
+	if _, seen := sv.cur[source]; seen {
+		return // cur is a subset of minute: a source new to either is new to cur
+	}
+	sv.cur[source] = struct{}{}
+	if sv.pending {
+		return
+	}
+	// the start inside the second: tick never sees it begin, so the episode's
+	// flag and gauges are set here; the 10 s save carries it to the store.
+	if sv.det.trigger(float64(len(sv.cur)), float64(len(sv.minute)), g.settings.Profile(g.profileLocked(serverID)), now) {
+		// down as the tick will judge this second: its calls so far all failed
+		answered, failed := g.st.callsSoFar()
+		sv.startedDown = g.down || failed > 0 && answered == 0
+		g.setAttackGaugesLocked(serverID, sv, g.labelDown)
 	}
 }
 
@@ -343,14 +368,14 @@ func (g *Guard) ForceAttackForTest(serverID string) {
 	defer g.mu.Unlock()
 	sv := g.serverLocked(serverID)
 	sv.pending = false
-	sv.det.warm = 0
+	sv.det.warm, sv.det.minute.warm = 0, 0
 	sv.det.attack, sv.det.since, sv.det.quietRun = true, g.cfg.Now(), 0
 }
 
 func (g *Guard) serverLocked(id string) *server {
 	sv, ok := g.servers[id]
 	if !ok {
-		sv = &server{det: newDetector(), cur: map[string]struct{}{}, pending: true}
+		sv = &server{det: newDetector(), cur: map[string]struct{}{}, minute: map[string]int64{}, pending: true}
 		g.servers[id] = sv
 		// present from the start, so increase() sees the first seconds
 		g.m.attackSeconds.WithLabelValues(id)
@@ -373,7 +398,6 @@ func (g *Guard) tick(ctx context.Context) {
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	p := g.settings.Profile(g.routerProfile())
 	if answered, failed := g.st.takeCalls(); failed > 0 && answered == 0 {
 		g.down, g.labelDown, g.upRun = true, true, 0
 	} else if answered > 0 {
@@ -392,12 +416,13 @@ func (g *Guard) tick(ctx context.Context) {
 		if sv.pending {
 			continue // registered after this tick's restore; next tick
 		}
-		x := float64(len(sv.cur))
+		x, x60 := float64(len(sv.cur)), float64(len(sv.minute))
 		if len(sv.cur) > 0 {
 			sv.cur = map[string]struct{}{} // a fresh map frees a flood's buckets
 		}
 		warming, was := sv.det.warm > 0, sv.det.attack
-		flagged, score := sv.det.step(x, p.K, p.Floor, now)
+		flagged, score := sv.det.step(x, x60, g.settings.Profile(g.profileLocked(id)), now)
+		pruneMinute(sv, now)
 		if sv.det.warm == 0 {
 			sv.retry = false
 		}
@@ -415,6 +440,20 @@ func (g *Guard) tick(ctx context.Context) {
 			g.m.attackSeconds.WithLabelValues(id).Inc()
 		}
 		g.setAttackGaugesLocked(id, sv, g.labelDown)
+	}
+}
+
+// pruneMinute drops the sources last seen 60 s or more before now, so after
+// the tick the window holds the 59 seconds before and the one starting.
+func pruneMinute(sv *server, now time.Time) {
+	n, cut := len(sv.minute), now.Unix()-60
+	for src, at := range sv.minute {
+		if at <= cut {
+			delete(sv.minute, src)
+		}
+	}
+	if n > 0 && len(sv.minute) == 0 {
+		sv.minute = map[string]int64{} // a fresh map frees a flood's buckets
 	}
 }
 
@@ -482,6 +521,9 @@ func restoreLocked(sv *server, raw string, now time.Time) {
 	}
 	d := sv.det
 	d.fast, d.slow, d.warm = ewma{s.FM, s.FV}, ewma{s.SM, s.SV}, 0
+	if s.M {
+		d.minute = baselines{fast: ewma{s.MFM, s.MFV}, slow: ewma{s.MSM, s.MSV}}
+	}
 	sv.cleared = s.Clear
 	d.since = time.UnixMilli(s.Since)
 	if s.Attack && now.UnixMilli()-s.Saved < restoreAttackUnder.Milliseconds() {
@@ -528,7 +570,8 @@ func (g *Guard) save(ctx context.Context) error {
 		}
 		b, _ := json.Marshal(savedState{FM: d.fast.mean, FV: d.fast.v, SM: d.slow.mean, SV: d.slow.v,
 			Attack: d.attack, Since: d.since.UnixMilli(), Clear: sv.cleared, Saved: now,
-			StartedDown: d.attack && sv.startedDown})
+			StartedDown: d.attack && sv.startedDown,
+			MFM:         d.minute.fast.mean, MFV: d.minute.fast.v, MSM: d.minute.slow.mean, MSV: d.minute.slow.v, M: d.minute.warm == 0})
 		kv[g.stateKey(id)] = b
 	}
 	g.mu.Unlock()
@@ -744,14 +787,6 @@ func (g *Guard) poll(ctx context.Context) error {
 		}
 	}
 	return readErr
-}
-
-// routerProfile is the profile every server of this router detects with.
-func (g *Guard) routerProfile() ProfileName {
-	if g.m.nethernet {
-		return Bedrock
-	}
-	return JavaOffline
 }
 
 // readProfiles reads mode:<id> and pause:<id> of every server routed or seen,
