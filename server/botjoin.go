@@ -66,8 +66,9 @@ func trustedProxyHeader(h *proxyproto.Header) bool {
 	return h != nil && !h.Command.IsLocal() && h.SourceAddr != nil
 }
 
-// admit counts one join attempt and, while the server is under attack and the
-// Java mitigation is on, runs the rejoin challenge for an unknown source; name
+// admit counts one join attempt and, while the server is under attack and its
+// profile filters (Guard.Filtering: the profile's mitigation, not paused), runs
+// the rejoin challenge for an unknown source; name
 // is the Login Start name ("" for transfer intent), which the wait is kept per;
 // protocol picks the form of the kick (kickBot, style.go).
 // It returns false after kicking. Any store error lets the attempt through.
@@ -79,7 +80,7 @@ func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src, name 
 		known, err = b.store.KnownGood(ctx, src)
 	}
 	b.guard.Attempt(serverID, src, known)
-	if known || !b.guard.Settings().JavaOffline.Mitigation || !b.guard.UnderAttack(serverID) || !challengeable(src, srcOK) {
+	if known || !b.guard.Filtering(serverID) || !b.guard.UnderAttack(serverID) || !challengeable(src, srcOK) {
 		return true
 	}
 	result := "store_error" // a known-good lookup error lets the attempt through

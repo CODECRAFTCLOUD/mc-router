@@ -750,3 +750,98 @@ func TestBotJoinSharedAttackChallengesOnAQuietReplica(t *testing.T) {
 	assertAttackKick(t, l.join(t, botSrc, intentJoin))
 	assert.Equal(t, int32(0), l.dialed.Load())
 }
+
+// profileSettings is the settings key with the spec's profile defaults.
+const profileSettings = `{"profiles":{
+ "javaOffline":{"mitigation":true, "floor":3,"minuteFloor":10,"k":6,"quietSeconds":600},
+ "javaOnline": {"mitigation":false,"floor":5,"minuteFloor":30,"k":6,"quietSeconds":600},
+ "bedrock":    {"mitigation":false,"floor":3,"minuteFloor":20,"k":6,"quietSeconds":600}}}`
+
+// warmProfiles puts profileSettings in the store, restores the server from a
+// state saved past warm-up with quiet baselines, and polls (Reload), so any
+// mode:<id> or pause:<id> set before applies.
+func (l *botLab) warmProfiles(t *testing.T) {
+	t.Helper()
+	require.NoError(t, l.mr.Set("settings", profileSettings))
+	saved := fmt.Sprintf(`{"fm":0,"fv":0,"sm":0,"sv":0,"saved":%d}`, l.clk.now().UnixMilli())
+	require.NoError(t, l.mr.Set("state:mc-router:node-a:"+botID, saved))
+	require.NoError(t, l.guard.Reload(t.Context()))
+}
+
+// pause sets the customer pause as the API writes it.
+func (l *botLab) pause(t *testing.T) {
+	t.Helper()
+	v := fmt.Sprintf(`{"until":%d,"by":"user-1"}`, l.clk.now().Add(24*time.Hour).UnixMilli())
+	require.NoError(t, l.mr.Set("pause:"+botID, v))
+}
+
+// gauge is the value of the one series of a gauge ("" when it has none).
+func (l *botLab) gauge(t *testing.T, name string) string {
+	t.Helper()
+	mfs, err := l.reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() == name && len(mf.GetMetric()) == 1 {
+			return fmt.Sprint(mf.GetMetric()[0].GetGauge().GetValue())
+		}
+	}
+	return ""
+}
+
+func src(i int) string { return fmt.Sprintf("203.0.113.%d", i) }
+
+func TestAdmitChallengesWhenProfileFilters(t *testing.T) {
+	l := newBotLab(t, botLabOpts{})
+	l.warmProfiles(t)
+	require.Equal(t, botguard.JavaOffline, l.guard.ProfileOf(botID))
+	l.guard.ForceAttackForTest(botID)
+	assertAttackKick(t, l.join(t, botSrc, intentJoin))
+}
+
+func TestAdmitPassesWhilePaused(t *testing.T) {
+	l := newBotLab(t, botLabOpts{})
+	l.pause(t)
+	l.warmProfiles(t)
+	for i := range 4 { // the 4th starts the attack inside the second
+		assert.Equal(t, backendHi, l.join(t, src(i+1), intentJoin), "join %d", i+1)
+	}
+	assert.True(t, l.guard.UnderAttack(botID), "the attack is still tracked")
+	assert.Equal(t, "1", l.gauge(t, "mc_router_bot_attack_active"))
+	assert.Equal(t, "0", l.gauge(t, "mc_router_bot_filtering"))
+	assert.Equal(t, 0, testutil.CollectAndCount(l.m.BotChallenge))
+}
+
+func TestAdmitOnlineServerNotFilteredByDefault(t *testing.T) {
+	l := newBotLab(t, botLabOpts{})
+	require.NoError(t, l.mr.Set("mode:"+botID, "online"))
+	l.warmProfiles(t)
+	require.Equal(t, botguard.JavaOnline, l.guard.ProfileOf(botID))
+	l.guard.ForceAttackForTest(botID)
+	assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+	assert.Equal(t, 0, testutil.CollectAndCount(l.m.BotChallenge))
+}
+
+// Spec Goal 1: on a warm, quiet server the attempt that starts the attack
+// (the max(floor, k/2) + 1 = 4th distinct unknown source in one second) is
+// itself challenged.
+func TestTriggeringAttemptIsChallenged(t *testing.T) {
+	l := newBotLab(t, botLabOpts{})
+	l.warmProfiles(t)
+	for i := range 3 {
+		assert.Equal(t, backendHi, l.join(t, src(i+1), intentJoin), "join %d", i+1)
+	}
+	require.False(t, l.guard.UnderAttack(botID))
+	assertAttackKick(t, l.join(t, src(4), intentJoin))
+	assert.Equal(t, 1.0, l.challenges("kicked"))
+}
+
+func TestKnownGoodNeverChallenged(t *testing.T) {
+	l := newBotLab(t, botLabOpts{})
+	l.warmProfiles(t)
+	require.NoError(t, l.mr.Set("kg:"+botSrc, "other-server"))
+	l.guard.ForceAttackForTest(botID)
+	require.True(t, l.guard.Filtering(botID))
+	assert.Equal(t, backendHi, l.join(t, botSrc, intentJoin))
+	assert.Equal(t, 1.0, l.attempts("known"))
+	assert.Equal(t, 0, testutil.CollectAndCount(l.m.BotChallenge))
+}

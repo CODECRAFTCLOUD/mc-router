@@ -2,6 +2,7 @@ package nethernet
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -41,4 +42,21 @@ func TestShadowPoolDropsWhenFull(t *testing.T) {
 		require.Fail(t, "submit blocked on a full queue")
 	}
 	assert.Equal(t, 1.0, testutil.ToFloat64(f.bot.Metrics.VerifyShadowDropped))
+}
+
+// Under an attack the identity check runs only when the bedrock profile
+// filters: with it off a join without a valid identity is let through.
+func TestShadowVerifiesOnlyWhenBedrockFilters(t *testing.T) {
+	for _, tc := range []struct {
+		mitigation bool
+		want       int
+	}{{false, http.StatusOK}, {true, http.StatusForbidden}} {
+		f := newBotFixture(t, tc.mitigation)
+		f.bot.Guard.ForceAttackForTest(sigServer)
+		require.Equal(t, tc.mitigation, f.bot.Guard.Filtering(sigServer))
+		addr := f.serve(t, 19132)
+		resp, _ := sigDo(t, addr, sigReq{body: f.junkOffer(t)})
+		require.NotNil(t, resp)
+		assert.Equal(t, tc.want, resp.StatusCode, "bedrock.mitigation %v", tc.mitigation)
+	}
 }

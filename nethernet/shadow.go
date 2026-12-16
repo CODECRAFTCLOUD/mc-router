@@ -96,8 +96,8 @@ func (b *BotJoin) mint(s Session, bound bool, open time.Duration) {
 	}()
 }
 
-// botAttempt counts one POST /v1/join for a routed server and, under attack with
-// the Bedrock mitigation on, checks it. It answers the client itself and
+// botAttempt counts one POST /v1/join for a routed server and, under attack while
+// the bedrock profile filters, checks it. It answers the client itself and
 // returns false when the join is refused; checked is true when Verify already
 // ran (no shadow check is then needed).
 func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend) (checked, ok bool) {
@@ -125,7 +125,7 @@ func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend) (checked
 	// Services) is checked on any pod: up to about 20 s after the attack starts
 	// elsewhere (the writer's save, then this pod's), and until up to about 40 s
 	// after it ends (the key's 30 s TTL after the last write).
-	if !bot.Guard.Settings().Bedrock.Mitigation || !bot.Guard.UnderAttack(id) {
+	if !(bot.Guard.Filtering(id) && bot.Guard.UnderAttack(id)) {
 		return false, true
 	}
 	return true, j.verifyUnderAttack(ctx, offer, id)
