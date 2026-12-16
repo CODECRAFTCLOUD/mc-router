@@ -91,8 +91,8 @@ func newServer(ctx context.Context, config *Config, handover bool) (*Server, err
 		// mc-router's /metrics serves the default registry (api_server.go)
 		botMetrics = botguard.NewMetrics(prometheus.DefaultRegisterer, "mc_router", false)
 		botGuard = botguard.New(botguard.Config{Router: "mc-router", Node: config.NodeName,
-			Defaults: botguard.Settings{JavaMitigation: config.BotJavaMitigation, K: config.BotK, Floor: config.BotFloor,
-				ConnRateLimit: config.ConnectionRateLimit, ConnRateLimitPerIP: config.ConnRateLimitPerIP}},
+			Defaults: botguard.LegacySettings(config.BotJavaMitigation, false, config.BotK, config.BotFloor,
+				config.ConnectionRateLimit, config.ConnRateLimitPerIP)},
 			botStore, botMetrics)
 		routes.WithBotTracker(botGuard)
 		go botGuard.Run(ctx)

@@ -79,7 +79,7 @@ func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src, name 
 		known, err = b.store.KnownGood(ctx, src)
 	}
 	b.guard.Attempt(serverID, src, known)
-	if known || !b.guard.Settings().JavaMitigation || !b.guard.UnderAttack(serverID) || !challengeable(src, srcOK) {
+	if known || !b.guard.Settings().JavaOffline.Mitigation || !b.guard.UnderAttack(serverID) || !challengeable(src, srcOK) {
 		return true
 	}
 	result := "store_error" // a known-good lookup error lets the attempt through

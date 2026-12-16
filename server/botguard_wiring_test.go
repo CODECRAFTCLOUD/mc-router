@@ -92,7 +92,7 @@ func newBotLab(t *testing.T, o botLabOpts) *botLab {
 	l.store.SetTimeoutForTest(time.Second)
 	l.m = botguard.NewMetrics(prometheus.NewRegistry(), "mc_router", false)
 	l.guard = botguard.New(botguard.Config{Router: "mc-router", Node: "node-a", Now: l.clk.now,
-		Defaults: botguard.Settings{JavaMitigation: o.mitigation, K: 6, Floor: 5}}, l.store, l.m)
+		Defaults: botguard.LegacySettings(o.mitigation, false, 6, 5, 0, 0)}, l.store, l.m)
 
 	l.backend = "127.0.0.1:1" // refuses at once: the probe treats the server as asleep
 	if !o.asleep {

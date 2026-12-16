@@ -294,7 +294,7 @@ func TestBotJoinOnWithStoreAddr(t *testing.T) {
 	bot, err := newBotJoin(c, reg, nil)
 	require.NoError(t, err)
 	require.NotNil(t, bot)
-	assert.True(t, bot.Guard.Settings().BedrockMitigation, "the CLI default holds until the settings key is read")
+	assert.True(t, bot.Guard.Settings().Bedrock.Mitigation, "the CLI default holds until the settings key is read")
 	assert.NotNil(t, bot.Metrics.VerifyShadowDropped, "the NetherNet-only series are registered")
 }
 

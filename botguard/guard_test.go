@@ -3,7 +3,6 @@ package botguard
 import (
 	"context"
 	"fmt"
-	"math"
 	"strconv"
 	"sync"
 	"testing"
@@ -18,7 +17,7 @@ import (
 
 const gid = "srv-1"
 
-var stage1 = Settings{K: defaultK, Floor: defaultFloor}
+var stage1 = LegacySettings(false, false, defaultK, defaultFloor, 0, 0)
 
 type testClock struct {
 	mu sync.Mutex
@@ -228,69 +227,6 @@ func TestGuardRestartAfterClearDoesNotRevive(t *testing.T) {
 	assert.Equal(t, warmupSeconds-1, b.g.servers[gid].det.warm, "and the stamp is not applied twice")
 }
 
-func TestGuardSettingsDefaultsWhenNeverRead(t *testing.T) {
-	f, mr := newGuard(t)
-	assert.Equal(t, stage1, f.g.Settings())
-	f.g.poll(t.Context())
-	assert.Equal(t, stage1, f.g.Settings())
-	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.settingsMissing))
-	mr.SetError("LOADING")
-	f.g.poll(t.Context())
-	assert.Equal(t, stage1, f.g.Settings())
-	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.mitigationEnabled))
-}
-
-func TestGuardSettingsMissingKeepsLastValue(t *testing.T) {
-	f, mr := newGuard(t)
-	want := Settings{JavaMitigation: true, BedrockMitigation: false, K: 4, Floor: 7}
-	require.NoError(t, mr.Set("settings", `{"javaMitigation":true,"bedrockMitigation":false,"k":4,"floor":7}`))
-	f.g.poll(t.Context())
-	assert.Equal(t, want, f.g.Settings())
-	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.mitigationEnabled))
-
-	mr.Del("settings")
-	f.g.poll(t.Context())
-	assert.Equal(t, want, f.g.Settings(), "missing key: last value kept")
-	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.settingsMissing))
-
-	mr.SetError("LOADING")
-	f.g.poll(t.Context())
-	assert.Equal(t, want, f.g.Settings(), "store error: last value kept")
-	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.storeErrors.WithLabelValues("settings")))
-	mr.SetError("")
-
-	require.NoError(t, mr.Set("settings", `not json`))
-	f.g.poll(t.Context())
-	assert.Equal(t, want, f.g.Settings(), "an unreadable value: last value kept")
-	assert.Equal(t, 2.0, testutil.ToFloat64(f.m.settingsMissing), "and counted")
-}
-
-func TestGuardSettingsFractionalFloorTruncates(t *testing.T) {
-	f, mr := newGuard(t)
-	require.NoError(t, mr.Set("settings", `{"javaMitigation":true,"bedrockMitigation":false,"k":6.5,"floor":5.5}`))
-	f.g.poll(t.Context())
-	assert.Equal(t, Settings{JavaMitigation: true, K: 6.5, Floor: 5}, f.g.Settings())
-	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.settingsMissing))
-}
-
-// k and floor out of the API's bounds (k 2-20, floor 1-100) fall back to the
-// startup flag values, not to the last value read.
-func TestGuardSettingsOutOfBoundsFallBackToDefaults(t *testing.T) {
-	f, mr := newGuard(t)
-	require.NoError(t, mr.Set("settings", `{"k":4,"floor":7}`))
-	f.g.poll(t.Context())
-	require.Equal(t, Settings{K: 4, Floor: 7}, f.g.Settings())
-	for _, v := range []string{`{"k":1.9,"floor":0.5}`, `{"k":20.5,"floor":101}`, `{"k":-6,"floor":-5}`} {
-		require.NoError(t, mr.Set("settings", v))
-		f.g.poll(t.Context())
-		assert.Equal(t, stage1, f.g.Settings(), v)
-	}
-	require.NoError(t, mr.Set("settings", `{"k":2,"floor":100}`))
-	f.g.poll(t.Context())
-	assert.Equal(t, Settings{K: 2, Floor: 100}, f.g.Settings(), "the bounds themselves are in range")
-	assert.False(t, within(math.NaN(), 2, 20), "NaN is out of range")
-}
-
 func TestGuardSettingsDriveDetection(t *testing.T) {
 	f, mr := newGuard(t)
 	require.NoError(t, mr.Set("settings", `{"javaMitigation":false,"bedrockMitigation":false,"k":6,"floor":7}`))
@@ -321,7 +257,7 @@ func TestGuardRunPollsAtStartAndStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { f.g.Run(ctx); close(done) }()
-	assert.Eventually(t, func() bool { return f.g.Settings().JavaMitigation }, time.Second, 5*time.Millisecond)
+	assert.Eventually(t, func() bool { return f.g.Settings().JavaOffline.Mitigation }, time.Second, 5*time.Millisecond)
 	cancel()
 	select {
 	case <-done:
@@ -774,7 +710,7 @@ func TestGuardReloadRestoresSavedStateBeforeAnyJoin(t *testing.T) {
 	require.False(t, b.g.UnderAttack(gid))
 	require.NoError(t, b.g.Reload(t.Context()))
 	assert.True(t, b.g.UnderAttack(gid), "the saved attack holds before the first join")
-	assert.Equal(t, Settings{JavaMitigation: true, K: 7, Floor: 9}, b.g.Settings())
+	assert.Equal(t, LegacySettings(true, false, 7, 9, 0, 0), b.g.Settings())
 	assert.NotContains(t, b.g.servers, "srv-never-joined", "no detector for a server with nothing saved")
 
 	mr.SetError("store down")
@@ -801,7 +737,7 @@ func TestGuardSettingsLoadedAfterTheFirstPoll(t *testing.T) {
 }
 
 // rateFlags are the connection rate limit flags of the rate settings tests.
-var rateFlags = Settings{K: defaultK, Floor: defaultFloor, ConnRateLimit: 200, ConnRateLimitPerIP: 5}
+var rateFlags = LegacySettings(false, false, defaultK, defaultFloor, 200, 5)
 
 func newRateGuard(t *testing.T, mr *miniredis.Miniredis) *guardFixture {
 	t.Helper()
@@ -866,8 +802,7 @@ func TestDecodeRateFieldsAbsent(t *testing.T) {
 	f := newRateGuard(t, mr)
 	require.NoError(t, mr.Set("settings", `{"k":4,"floor":7}`))
 	f.g.poll(t.Context())
-	want := rateFlags
-	want.K, want.Floor = 4, 7
+	want := LegacySettings(false, false, 4, 7, rateFlags.ConnRateLimit, rateFlags.ConnRateLimitPerIP)
 	assert.Equal(t, want, f.g.Settings())
 	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.settingsRejected.WithLabelValues("connRateLimit")))
 }
@@ -918,8 +853,7 @@ func TestDecodeRateFieldsAbsentAfterPresentTakeTheFlags(t *testing.T) {
 
 	require.NoError(t, mr.Set("settings", `{"javaMitigation":true}`))
 	f.g.poll(t.Context())
-	want := rateFlags
-	want.JavaMitigation, want.K, want.Floor = true, 4, 7
+	want := LegacySettings(true, false, 4, 7, rateFlags.ConnRateLimit, rateFlags.ConnRateLimitPerIP)
 	assert.Equal(t, want, f.g.Settings())
 	assert.Equal(t, 0.0, testutil.ToFloat64(f.m.settingsRejected.WithLabelValues("connRateLimit")), "absent is not a reject")
 }

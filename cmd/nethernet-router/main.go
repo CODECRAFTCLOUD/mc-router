@@ -368,9 +368,8 @@ func newBotJoin(cfg *Config, reg prometheus.Registerer, routes *nethernet.RouteT
 		return nil, err
 	}
 	m := botguard.NewMetrics(reg, "nethernet", true)
-	g := botguard.New(botguard.Config{Router: "nethernet", Node: cfg.NodeName, Defaults: botguard.Settings{
-		BedrockMitigation: cfg.BotBedrockMitigation, K: cfg.BotK, Floor: cfg.BotFloor,
-	}}, st, m)
+	g := botguard.New(botguard.Config{Router: "nethernet", Node: cfg.NodeName,
+		Defaults: botguard.LegacySettings(false, cfg.BotBedrockMitigation, cfg.BotK, cfg.BotFloor, 0, 0)}, st, m)
 	logrus.WithField("addr", cfg.BotStoreAddr).Info("nethernet-router: bot-join protection on")
 	return nethernet.NewBotJoin(g, st, m, routes), nil
 }

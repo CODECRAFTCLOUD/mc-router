@@ -41,7 +41,7 @@ func newBotFixture(t *testing.T, mitigation bool) *botFixture {
 	reg := prometheus.NewRegistry()
 	m := botguard.NewMetrics(reg, "nethernet", true)
 	g := botguard.New(botguard.Config{Router: "nethernet", Node: "node-a",
-		Defaults: botguard.Settings{K: 6, Floor: 5, BedrockMitigation: mitigation}}, st, m)
+		Defaults: botguard.LegacySettings(false, mitigation, 6, 5, 0, 0)}, st, m)
 	bot := NewBotJoin(g, st, m, f.routes)
 	f.routes.SetTracker(g) // as main wires it
 

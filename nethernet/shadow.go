@@ -125,7 +125,7 @@ func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend) (checked
 	// Services) is checked on any pod: up to about 20 s after the attack starts
 	// elsewhere (the writer's save, then this pod's), and until up to about 40 s
 	// after it ends (the key's 30 s TTL after the last write).
-	if !bot.Guard.Settings().BedrockMitigation || !bot.Guard.UnderAttack(id) {
+	if !bot.Guard.Settings().Bedrock.Mitigation || !bot.Guard.UnderAttack(id) {
 		return false, true
 	}
 	return true, j.verifyUnderAttack(ctx, offer, id)

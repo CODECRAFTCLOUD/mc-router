@@ -21,7 +21,7 @@ func newRateGuard(t *testing.T, mr *miniredis.Miniredis) *botguard.Guard {
 	require.NoError(t, err)
 	st.SetTimeoutForTest(time.Second)
 	return botguard.New(botguard.Config{Router: "mc-router", Node: "node-a",
-		Defaults: botguard.Settings{K: 6, Floor: 5, ConnRateLimit: 200, ConnRateLimitPerIP: 5}},
+		Defaults: botguard.LegacySettings(false, false, 6, 5, 200, 5)},
 		st, botguard.NewMetrics(prometheus.NewRegistry(), "mc_router", false))
 }
 

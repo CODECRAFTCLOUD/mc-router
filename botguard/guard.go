@@ -22,19 +22,6 @@ const (
 	goneTTL            = 24 * time.Hour   // how long a forgotten server's tombstone is kept
 )
 
-// Settings are the runtime settings, JSON in the store key "settings"; the
-// field names are the API's contract.
-type Settings struct {
-	JavaMitigation    bool    `json:"javaMitigation"`
-	BedrockMitigation bool    `json:"bedrockMitigation"`
-	K                 float64 `json:"k"`
-	Floor             int     `json:"floor"`
-	// The connection rate limits per second, global and per source IP; only
-	// mc-router applies them.
-	ConnRateLimit      int `json:"connRateLimit"`
-	ConnRateLimitPerIP int `json:"connRateLimitPerIp"`
-}
-
 type Config struct {
 	Router   string   // "mc-router" | "nethernet"; part of the state key
 	Node     string   // node name, from the NODE_NAME env
@@ -275,7 +262,7 @@ func (g *Guard) tick(ctx context.Context) {
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	k, floor := g.settings.K, g.settings.Floor
+	p := g.settings.Profile(g.routerProfile())
 	if answered, failed := g.st.takeCalls(); failed > 0 && answered == 0 {
 		g.down, g.labelDown, g.upRun = true, true, 0
 	} else if answered > 0 {
@@ -299,7 +286,7 @@ func (g *Guard) tick(ctx context.Context) {
 			sv.cur = map[string]struct{}{} // a fresh map frees a flood's buckets
 		}
 		warming, was := sv.det.warm > 0, sv.det.attack
-		flagged, score := sv.det.step(x, k, floor, now)
+		flagged, score := sv.det.step(x, p.K, p.Floor, now)
 		if sv.det.warm == 0 {
 			sv.retry = false
 		}
@@ -645,10 +632,18 @@ func (g *Guard) poll(ctx context.Context) error {
 	return readErr
 }
 
-func (g *Guard) setMitigationGauge(s Settings) {
-	on := s.JavaMitigation
+// routerProfile is the profile every server of this router detects with.
+func (g *Guard) routerProfile() ProfileName {
 	if g.m.nethernet {
-		on = s.BedrockMitigation
+		return Bedrock
+	}
+	return JavaOffline
+}
+
+func (g *Guard) setMitigationGauge(s Settings) {
+	on := s.JavaOffline.Mitigation || s.JavaOnline.Mitigation
+	if g.m.nethernet {
+		on = s.Bedrock.Mitigation
 	}
 	g.m.mitigationEnabled.Set(b2f(on))
 }
@@ -659,61 +654,3 @@ func b2f(b bool) float64 {
 	}
 	return 0
 }
-
-// decodeSettings reads the settings key over last, so a mitigation switch, k or
-// floor the key lacks keeps its last value. A rate limit the key lacks takes its
-// value from defaults, the startup flags, so a process started after the field
-// went away agrees with the running one. The numbers are JSON numbers; the
-// integer ones are truncated. A k or floor outside the API's bounds (k 2-20,
-// floor 1-100), or a rate limit outside the owner's (global 50-100000, per IP
-// 2-1000 per second), takes its value from defaults. rejected names the rate
-// limit fields out of bounds, for the settings_rejected_total metric.
-func decodeSettings(b []byte, last, defaults Settings) (s Settings, rejected []string, err error) {
-	var raw struct {
-		JavaMitigation     *bool    `json:"javaMitigation"`
-		BedrockMitigation  *bool    `json:"bedrockMitigation"`
-		K                  *float64 `json:"k"`
-		Floor              *float64 `json:"floor"`
-		ConnRateLimit      *float64 `json:"connRateLimit"`
-		ConnRateLimitPerIP *float64 `json:"connRateLimitPerIp"`
-	}
-	if err := json.Unmarshal(b, &raw); err != nil {
-		return last, nil, err
-	}
-	s = last
-	if raw.JavaMitigation != nil {
-		s.JavaMitigation = *raw.JavaMitigation
-	}
-	if raw.BedrockMitigation != nil {
-		s.BedrockMitigation = *raw.BedrockMitigation
-	}
-	if raw.K != nil {
-		s.K = defaults.K
-		if within(*raw.K, 2, 20) {
-			s.K = *raw.K
-		}
-	}
-	if raw.Floor != nil {
-		s.Floor = defaults.Floor
-		if within(*raw.Floor, 1, 100) {
-			s.Floor = int(*raw.Floor)
-		}
-	}
-	rateField := func(v *float64, lo, hi float64, field string, dst *int, flag int) {
-		*dst = flag
-		if v == nil {
-			return
-		}
-		if within(*v, lo, hi) {
-			*dst = int(*v)
-		} else {
-			rejected = append(rejected, field)
-		}
-	}
-	rateField(raw.ConnRateLimit, 50, 100000, "connRateLimit", &s.ConnRateLimit, defaults.ConnRateLimit)
-	rateField(raw.ConnRateLimitPerIP, 2, 1000, "connRateLimitPerIp", &s.ConnRateLimitPerIP, defaults.ConnRateLimitPerIP)
-	return s, rejected, nil
-}
-
-// within reports whether lo <= v <= hi; NaN never is.
-func within(v, lo, hi float64) bool { return v >= lo && v <= hi }
