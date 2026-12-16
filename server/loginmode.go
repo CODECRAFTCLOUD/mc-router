@@ -52,21 +52,32 @@ func readVarInt(b []byte) (v, n int, bad bool) {
 // it once. It keeps a copy of at most 10 bytes and never touches the relayed ones.
 // One goroutine only: the direction's own copy loop.
 type loginReplyObserver struct {
-	buf    [10]byte // two 5-byte VarInts always decide
-	n      int
-	done   bool
-	report func(botguard.Mode)
+	buf     [10]byte // two 5-byte VarInts always decide
+	n       int
+	done    bool
+	due     bool // decided by feed, not reported yet
+	verdict botguard.Mode
+	report  func(botguard.Mode)
 }
 
-// feed is called with the bytes just read, before they are written; it never changes p.
+// feed is called with the bytes just read, before they are written; it never
+// changes p and takes no lock. A verdict waits for flush.
 func (o *loginReplyObserver) feed(p []byte) {
 	if o.done {
 		return
 	}
 	o.n += copy(o.buf[o.n:], p)
 	if m, ok := classifyLoginReply(o.buf[:o.n]); ok {
-		o.done = true
-		o.report(m)
+		o.done, o.due, o.verdict = true, true, m
+	}
+}
+
+// flush reports the verdict feed decided; the relay calls it once the bytes
+// are written, so the report (which takes Guard.mu) never delays them.
+func (o *loginReplyObserver) flush() {
+	if o.due {
+		o.due = false
+		o.report(o.verdict)
 	}
 }
 

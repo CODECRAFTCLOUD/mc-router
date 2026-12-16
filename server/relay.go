@@ -25,8 +25,9 @@ type relayDir struct {
 	err    error // what Run returned; read only after done is closed
 	paused atomic.Bool
 	done   chan struct{}
-	// observe, when set, sees every read before it is written, and its eof the
-	// read error that ends the direction (not a pause: the session goes on elsewhere).
+	// observe, when set, sees every read before it is written and reports after
+	// the write; its eof sees the read error that ends the direction (not a
+	// pause: the session goes on elsewhere).
 	observe *loginReplyObserver
 }
 
@@ -57,7 +58,11 @@ func (r *relayDir) Run() (n int64, err error) {
 			if r.observe != nil {
 				r.observe.feed(buf[:m])
 			}
-			if n, err = r.write(buf[:m], n); err != nil {
+			n, err = r.write(buf[:m], n)
+			if r.observe != nil {
+				r.observe.flush() // after the write, failed or not
+			}
+			if err != nil {
 				return n, err
 			}
 		}

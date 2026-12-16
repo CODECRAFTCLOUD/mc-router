@@ -68,8 +68,12 @@ func TestObserverSplitAcrossReads(t *testing.T) {
 	o := got.observer()
 	first, rest := []byte{0x05}, []byte{0x01, 0x00, 0x01, 0xab, 0xcd}
 	o.feed(first)
+	o.flush()
 	assert.Empty(t, got, "one byte decides nothing")
 	o.feed(rest)
+	assert.Empty(t, got, "the verdict waits for flush, after the write")
+	o.flush()
+	o.flush()
 	assert.Equal(t, verdicts{botguard.ModeOnline}, got)
 	assert.Equal(t, []byte{0x05}, first, "feed never changes its input")
 	assert.Equal(t, []byte{0x01, 0x00, 0x01, 0xab, 0xcd}, rest, "feed never changes its input")
@@ -79,8 +83,11 @@ func TestObserverReportsOnce(t *testing.T) {
 	var got verdicts
 	o := got.observer()
 	o.feed([]byte{0x03, 0x03, 0x80, 0x02})
+	o.flush()
 	o.feed([]byte{0x05, 0x01, 0x00, 0x01, 0xab, 0xcd})
+	o.flush()
 	o.feed([]byte{0x05, 0x01})
+	o.flush()
 	o.eof()
 	assert.Equal(t, verdicts{botguard.ModeOffline}, got)
 }
@@ -89,6 +96,7 @@ func TestObserverEOFWithoutVerdictReportsNone(t *testing.T) {
 	var got verdicts
 	o := got.observer()
 	o.feed([]byte{0x05})
+	o.flush()
 	o.eof()
 	o.eof()
 	assert.Equal(t, verdicts{botguard.ModeUnknown}, got)

@@ -58,9 +58,11 @@ type botLabOpts struct {
 	mitigation bool
 	untrusted  bool // the router does not trust the test client's PROXY header
 	// reply, when set, is what the backend sends instead of its Disconnect;
-	// hold, when set, is waited on before it does.
-	reply []byte
-	hold  chan struct{}
+	// hold, when set, is waited on before it does; closeAfterReply then
+	// half-closes (a full close with the Login Start unread would send an RST).
+	reply           []byte
+	hold            chan struct{}
+	closeAfterReply bool
 }
 
 type botLab struct {
@@ -126,6 +128,9 @@ func newBotLab(t *testing.T, o botLabOpts) *botLab {
 					}
 					if o.reply != nil {
 						_, _ = conn.Write(o.reply)
+						if o.closeAfterReply {
+							_ = conn.(*net.TCPConn).CloseWrite()
+						}
 					} else {
 						_ = mcproto.WriteLoginDisconnect(conn, `{"text":"`+backendHi+`"}`)
 					}
