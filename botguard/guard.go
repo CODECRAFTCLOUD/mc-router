@@ -21,6 +21,7 @@ const (
 	storeUpAfter       = 3                // answered seconds in a row before the store_down label reads up again
 	goneTTL            = 24 * time.Hour   // how long a forgotten server's tombstone is kept
 	modeWriteEvery     = time.Hour        // at most one mode:<id> write per server and verdict
+	minuteCap          = 10_000           // minute window entries per server: above every MinuteFloor (≤ 1000), so no decision changes
 )
 
 // Mode is a Java server's login mode, as the Java router learns it from a
@@ -47,6 +48,10 @@ func (m Mode) String() string {
 type modeEntry struct {
 	val   Mode
 	wrote [3]time.Time // the last mode:<id> write per verdict, for the hourly throttle
+	// unconfirmed: a local offline verdict whose store write has not succeeded
+	// (in flight or failed); a poll that reads online leaves it as it is.
+	unconfirmed bool
+	confirmed   uint64 // Guard.modeSeq when the last offline write succeeded
 }
 
 type Config struct {
@@ -113,6 +118,7 @@ type Guard struct {
 	// customer pause; the NetherNet router leaves them empty.
 	modes      map[string]*modeEntry
 	pauseUntil map[string]int64
+	modeSeq    uint64 // counts confirmed offline writes, so a poll can tell a read older than one
 	settings   Settings
 	down       bool // the store is down: the last second with calls had failures and no answer
 	// labelDown is the store_down label: down at once with down, up again only
@@ -198,9 +204,11 @@ func (g *Guard) Attempt(serverID, source string, known bool) {
 		return
 	}
 	now := g.cfg.Now()
-	sv.minute[source] = now.Unix()
+	if _, in := sv.minute[source]; in || len(sv.minute) < minuteCap {
+		sv.minute[source] = now.Unix()
+	}
 	if _, seen := sv.cur[source]; seen {
-		return // cur is a subset of minute: a source new to either is new to cur
+		return // a source new to minute this second is new to cur too
 	}
 	sv.cur[source] = struct{}{}
 	if sv.pending {
@@ -209,9 +217,10 @@ func (g *Guard) Attempt(serverID, source string, known bool) {
 	// the start inside the second: tick never sees it begin, so the episode's
 	// flag and gauges are set here; the 10 s save carries it to the store.
 	if sv.det.trigger(float64(len(sv.cur)), float64(len(sv.minute)), g.settings.Profile(g.profileLocked(serverID)), now) {
-		// down as the tick will judge this second: its calls so far all failed
+		// down as the tick will judge this second: an answered call means up, a
+		// failed one down; with no call yet, the last second's verdict
 		answered, failed := g.st.callsSoFar()
-		sv.startedDown = g.down || failed > 0 && answered == 0
+		sv.startedDown = answered == 0 && (failed > 0 || g.down)
 		g.setAttackGaugesLocked(serverID, sv, g.labelDown)
 	}
 }
@@ -242,10 +251,27 @@ func (g *Guard) ObserveMode(serverID string, m Mode) {
 		return
 	}
 	e.wrote[m] = now
+	if m == ModeOffline {
+		e.unconfirmed = true
+	}
 	g.st.writes.Add(1)
 	go func() {
 		defer g.st.writes.Done()
-		_ = g.st.writeMode(context.Background(), serverID, m)
+		err := g.st.writeMode(context.Background(), serverID, m)
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.modes[serverID] != e {
+			return // forgotten, or reset by a poll that found the key missing
+		}
+		switch {
+		case err != nil:
+			if e.wrote[m].Equal(now) {
+				e.wrote[m] = time.Time{} // the next verdict writes again
+			}
+		case m == ModeOffline:
+			g.modeSeq++
+			e.unconfirmed, e.confirmed = false, g.modeSeq
+		}
 	}()
 }
 
@@ -800,9 +826,12 @@ func (g *Guard) poll(ctx context.Context) error {
 // readProfiles reads mode:<id> and pause:<id> of every server routed or seen,
 // in one MGET. A store error keeps the modes in memory and drops every pause:
 // a pause that cannot be read leaves the server protected. A missing or other
-// mode value is unknown, and the write throttle starts over.
+// mode value is unknown, and the write throttle starts over. An online value
+// never undoes a local offline verdict the store has not confirmed, nor one
+// confirmed after this read began.
 func (g *Guard) readProfiles(ctx context.Context) {
 	g.mu.Lock()
+	seq := g.modeSeq
 	ids := make([]string, 0, len(g.routed)+len(g.servers))
 	for id := range g.routed {
 		ids = append(ids, id)
@@ -837,9 +866,12 @@ func (g *Guard) readProfiles(ctx context.Context) {
 		}
 		switch vs[i] {
 		case "offline":
-			g.modeLocked(id).val = ModeOffline
+			e := g.modeLocked(id)
+			e.val, e.unconfirmed = ModeOffline, false
 		case "online":
-			g.modeLocked(id).val = ModeOnline
+			if e := g.modeLocked(id); !e.unconfirmed && e.confirmed <= seq {
+				e.val = ModeOnline
+			}
 		default:
 			delete(g.modes, id)
 		}

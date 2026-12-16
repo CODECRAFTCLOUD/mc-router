@@ -14,7 +14,7 @@ import (
 
 const (
 	storeTimeout      = 20 * time.Millisecond
-	markTimeout       = 500 * time.Millisecond // MarkKnownGood: at session end, off the join path
+	markTimeout       = 500 * time.Millisecond // MarkKnownGood (at session end) and writeMode: off the join path
 	knownGoodCacheTTL = 60 * time.Second
 	knownGoodTTL      = 14 * 24 * time.Hour
 	xuidKeyTTL        = 2 * time.Minute
@@ -222,8 +222,9 @@ redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
 return 1`
 
 // writeMode records a mode verdict at mode:<id> for 7 days (EVAL of stickyMode).
+// It runs in the background, off the join path, so it gets 500 ms.
 func (s *Store) writeMode(ctx context.Context, serverID string, m Mode) error {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	ctx, cancel := context.WithTimeout(ctx, max(s.timeout, markTimeout))
 	defer cancel()
 	return s.done("mode_write", s.c.Eval(ctx, stickyMode, []string{"mode:" + serverID}, m.String(), int(modeTTL.Seconds())).Err())
 }

@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	mrserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -1251,4 +1253,123 @@ func TestClearRebuildsMinuteBaselines(t *testing.T) {
 		drip(i)
 		require.False(t, f.g.UnderAttack(gid), "a following minute of 15 (second %d)", i)
 	}
+}
+
+// onlineServer is a Java guard whose s1 the store says is online, read by a poll.
+func onlineServer(t *testing.T) (*guardFixture, *miniredis.Miniredis) {
+	f, mr := newGuard(t)
+	f.g.Track("s1")
+	require.NoError(t, mr.Set("mode:s1", "online"))
+	f.g.poll(t.Context())
+	require.Equal(t, JavaOnline, f.g.ProfileOf("s1"))
+	return f, mr
+}
+
+// Review F1: a failed offline write neither uses up the hourly throttle nor
+// lets the next poll put the store's stale online back.
+func TestModeFailedOfflineWriteHoldsAndRetries(t *testing.T) {
+	f, mr := onlineServer(t)
+	mr.Server().SetPreHook(func(p *mrserver.Peer, cmd string, _ ...string) bool {
+		if cmd == "EVAL" {
+			p.WriteError("ERR write refused")
+			return true
+		}
+		return false
+	})
+	f.g.ObserveMode("s1", ModeOffline)
+	f.settle()
+	f.g.poll(t.Context())
+	assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"), "the store's stale online does not undo an unwritten offline verdict")
+
+	mr.Server().SetPreHook(nil)
+	f.clk.advance(10 * time.Minute)
+	f.g.ObserveMode("s1", ModeOffline)
+	f.settle()
+	v, _ := mr.Get("mode:s1")
+	assert.Equal(t, "offline", v, "the next verdict writes again")
+	f.g.poll(t.Context())
+	assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"))
+}
+
+// Review F1: a poll that reads online while the offline write is in flight, or
+// whose read began before the write landed, keeps javaOffline.
+func TestModePollRacingTheWriteKeepsOffline(t *testing.T) {
+	f, mr := onlineServer(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	mr.Server().SetPreHook(func(_ *mrserver.Peer, cmd string, _ ...string) bool {
+		if cmd == "EVAL" {
+			close(entered)
+			<-release
+		}
+		return false
+	})
+	f.g.ObserveMode("s1", ModeOffline)
+	<-entered
+	f.g.poll(t.Context())
+	assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"), "the write is in flight")
+	close(release)
+	f.settle()
+	f.g.poll(t.Context())
+	assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"), "the store reads offline")
+
+	// the read comes back with the old online after the write landed: the MGET
+	// answers online, and the write is confirmed before the poll applies it
+	f, mr = onlineServer(t)
+	f.clk.advance(2 * modeWriteEvery)
+	entered, release = make(chan struct{}), make(chan struct{})
+	mr.Server().SetPreHook(func(p *mrserver.Peer, cmd string, args ...string) bool {
+		switch cmd {
+		case "EVAL":
+			close(entered)
+			<-release
+		case "MGET":
+			close(release)
+			f.settle()
+			p.WriteLen(len(args))
+			for _, k := range args {
+				if strings.HasPrefix(k, "mode:") {
+					p.WriteBulk("online")
+				} else {
+					p.WriteNull()
+				}
+			}
+			return true
+		}
+		return false
+	})
+	f.g.ObserveMode("s1", ModeOffline)
+	<-entered
+	f.g.poll(t.Context())
+	assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"), "a read older than the confirmed write")
+}
+
+// Review F3: in the second the store recovers, an answered call means the
+// attack did not start with the store down.
+func TestInSecondTriggerInTheRecoverySecond(t *testing.T) {
+	f, mr := tableGuard(t)
+	mr.SetError("LOADING")
+	f.g.save(t.Context())
+	f.second(t)
+	require.True(t, f.g.down)
+	mr.SetError("")
+	_, _ = f.g.st.KnownGood(t.Context(), "1.2.3.4")
+	f.flood(gid, 4)
+	require.True(t, f.g.UnderAttack(gid))
+	assertGauge(t, 0, f.m.attackStartedStoreDown.WithLabelValues(gid))
+	f.second(t)
+	assertGauge(t, 0, f.m.attackStartedStoreDown.WithLabelValues(gid), "the tick agrees")
+}
+
+// Review F4: the minute window stops growing at its cap; the per-second rule
+// still counts every source.
+func TestMinuteWindowCapped(t *testing.T) {
+	f, _ := tableGuard(t)
+	for i := range minuteCap + 500 {
+		f.g.Attempt(gid, src(i), false)
+	}
+	assert.Len(t, f.g.servers[gid].minute, minuteCap)
+	assert.True(t, f.g.UnderAttack(gid))
+	f.second(t)
+	assert.Equal(t, float64(minuteCap+500), f.lastX(gid))
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.flaggedSeconds.WithLabelValues(gid)))
 }
