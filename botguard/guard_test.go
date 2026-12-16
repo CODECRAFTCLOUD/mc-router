@@ -1373,3 +1373,47 @@ func TestMinuteWindowCapped(t *testing.T) {
 	assert.Equal(t, float64(minuteCap+500), f.lastX(gid))
 	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.flaggedSeconds.WithLabelValues(gid)))
 }
+
+// Re-review N1: after a failed offline write, a later online verdict (the
+// owner turned online-mode back on) lets the store's online through again.
+func TestModeOnlineVerdictEndsAFailedOfflineHold(t *testing.T) {
+	f, mr := onlineServer(t)
+	evals := 0
+	mr.Server().SetPreHook(func(p *mrserver.Peer, cmd string, _ ...string) bool {
+		if cmd == "EVAL" {
+			if evals++; evals == 1 {
+				p.WriteError("ERR write refused")
+				return true
+			}
+		}
+		return false
+	})
+	f.g.ObserveMode("s1", ModeOffline)
+	f.settle()
+	f.g.poll(t.Context())
+	require.Equal(t, JavaOffline, f.g.ProfileOf("s1"), "held while the offline write is unconfirmed")
+	f.g.ObserveMode("s1", ModeOnline)
+	assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"), "an online verdict still reaches memory only from the store")
+	f.settle()
+	f.g.poll(t.Context())
+	assert.Equal(t, JavaOnline, f.g.ProfileOf("s1"))
+	v, _ := mr.Get("mode:s1")
+	assert.Equal(t, "online", v, "the poll did not retry the stale offline write")
+}
+
+// Re-review N3: the mode write runs off the join path, so it outlasts the
+// 20 ms lookup budget.
+func TestModeWriteOutlastsTheLookupBudget(t *testing.T) {
+	f, mr := newGuard(t)
+	f.g.st.timeout = storeTimeout // the real 20 ms budget
+	mr.Server().SetPreHook(func(_ *mrserver.Peer, cmd string, _ ...string) bool {
+		if cmd == "EVAL" {
+			time.Sleep(100 * time.Millisecond)
+		}
+		return false
+	})
+	f.g.ObserveMode("s1", ModeOffline)
+	f.settle()
+	v, _ := mr.Get("mode:s1")
+	assert.Equal(t, "offline", v)
+}

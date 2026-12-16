@@ -21,7 +21,7 @@ const (
 	storeUpAfter       = 3                // answered seconds in a row before the store_down label reads up again
 	goneTTL            = 24 * time.Hour   // how long a forgotten server's tombstone is kept
 	modeWriteEvery     = time.Hour        // at most one mode:<id> write per server and verdict
-	minuteCap          = 10_000           // minute window entries per server: above every MinuteFloor (≤ 1000), so no decision changes
+	minuteCap          = 10_000           // minute window entries per server; above every MinuteFloor (≤ 1000)
 )
 
 // Mode is a Java server's login mode, as the Java router learns it from a
@@ -230,8 +230,10 @@ func (g *Guard) Attempt(serverID, source string, known bool) {
 // "none" the router counts itself. An offline verdict sets the server's mode
 // in memory at once; an online one reaches memory only from the store, on the
 // next poll, so a router start never weakens a server before it has read the
-// store. The store write runs in the background, at most once an hour per
-// server and verdict; it never blocks.
+// store. A later online verdict ends the hold of an offline one whose write
+// never succeeded, so the store's online applies again. The store write runs
+// in the background and never blocks: at most once an hour per server and
+// verdict once a write succeeds; a failed write frees the slot.
 func (g *Guard) ObserveMode(serverID string, m Mode) {
 	if g.m.nethernet || m == ModeUnknown {
 		return
@@ -245,6 +247,8 @@ func (g *Guard) ObserveMode(serverID string, m Mode) {
 	e := g.modeLocked(serverID)
 	if m == ModeOffline {
 		e.val = ModeOffline
+	} else {
+		e.unconfirmed = false // memory stays as it is: online reaches it only from a poll
 	}
 	now := g.cfg.Now()
 	if !e.wrote[m].IsZero() && now.Sub(e.wrote[m]) < modeWriteEvery {
