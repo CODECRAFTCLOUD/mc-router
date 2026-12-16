@@ -80,8 +80,10 @@ func shadowResult(err error) string {
 // stayed open at least knownGoodSession, its server mints now (its current
 // route, so a revoke during the session stops the mint) and its source may be
 // known-good. The store write runs off the caller's lock.
-func (b *BotJoin) mint(s Session, bound bool, open time.Duration) {
-	if b == nil || !bound || s.ServerID == "" || open < knownGoodSession || !b.routes.mints(s.ServerID) {
+// A session that overlapped an attack never mints (DEVIATIONS #1961).
+func (b *BotJoin) mint(s Session, bound bool, created time.Time) {
+	if b == nil || !bound || s.ServerID == "" || time.Since(created) < knownGoodSession || !b.routes.mints(s.ServerID) ||
+		b.Guard.AttackDuring(s.ServerID, created) {
 		return
 	}
 	src, ok := botguard.Source(s.SignalIP, s.SignalIPTrusted)

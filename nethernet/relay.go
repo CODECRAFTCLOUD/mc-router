@@ -642,7 +642,7 @@ func (r *Relay) dropLocked(pair string, rs *relaySession) {
 		// result with the session in the shared registry if that share grows.
 		r.opt.Metrics.verifyShadow(rs.shadow, bound)
 	}
-	r.opt.Bot.mint(rs.s, bound, time.Since(rs.created))
+	r.opt.Bot.mint(rs.s, bound, rs.created)
 	r.releaseIPLocked(rs)
 	if r.byClient[rs.client] == rs {
 		delete(r.byClient, rs.client)

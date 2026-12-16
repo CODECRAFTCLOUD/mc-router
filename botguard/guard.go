@@ -95,6 +95,7 @@ type server struct {
 	startedDown bool                // the current attack started while the store was down
 	retry       bool                // the restore read failed: retry it each tick until the start warm-up ends
 	shared      bool                // another node's attack:<router>:<id> is newer than the clear
+	attackSeen  time.Time           // the last tick that saw an attack here or shared (zero: none)
 }
 
 // routedServer is the shared attack state of a routed server, kept apart from
@@ -344,6 +345,25 @@ func (g *Guard) UnderAttack(serverID string) bool {
 	return r != nil && r.since > r.cleared
 }
 
+// AttackDuring reports whether serverID was under attack at any time since
+// began: now, or on a tick since, or by an attack that started since (the
+// restored start, for a session handed over across a router upgrade). A session
+// that overlaps an attack never mints known-good: a bot that joined before the
+// detector fired must not leave with a pass (DEVIATIONS #1961).
+func (g *Guard) AttackDuring(serverID string, began time.Time) bool {
+	if g.UnderAttack(serverID) {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	sv, ok := g.servers[serverID]
+	if !ok {
+		return false
+	}
+	return !sv.attackSeen.IsZero() && !sv.attackSeen.Before(began) ||
+		!sv.det.since.IsZero() && !sv.det.since.Before(began)
+}
+
 // OnSettings sets fn and calls it once with the settings as they are now, then
 // after each poll that changes them. Under notifyMu, so a poll that ends during
 // the registration delivers after it, never before with an older value after.
@@ -467,6 +487,9 @@ func (g *Guard) tick(ctx context.Context) {
 		}
 		if sv.det.attack {
 			g.m.attackSeconds.WithLabelValues(id).Inc()
+		}
+		if sv.det.attack || sv.shared {
+			sv.attackSeen = now
 		}
 		g.setAttackGaugesLocked(id, sv, g.labelDown)
 	}

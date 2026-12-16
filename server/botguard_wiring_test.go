@@ -850,3 +850,18 @@ func TestKnownGoodNeverChallenged(t *testing.T) {
 	assert.Equal(t, 1.0, l.attempts("known"))
 	assert.Equal(t, 0, testutil.CollectAndCount(l.m.BotChallenge))
 }
+
+// DEVIATIONS #1961: a 10-minute session that overlaps an attack mints nothing,
+// so a bot that joined before the detector fired leaves without a pass.
+func TestBotJoinNoMintWhenAttackDuringSession(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mint: true})
+	conn := l.dial(t, botSrc, intentJoin)
+	require.Equal(t, backendHi, reply(conn), "the session is open before the attack")
+	l.guard.ForceAttackForTest(botID)
+	l.clk.advance(10 * time.Minute)
+	require.NoError(t, conn.Close())
+	require.Eventually(t, func() bool { return atomic.LoadInt32(&l.c.totalActiveConnections) == 0 },
+		3*time.Second, 10*time.Millisecond, "the session ended")
+	assert.Never(t, func() bool { return l.mr.Exists("kg:" + botSrc) }, 300*time.Millisecond, 10*time.Millisecond)
+	assert.Equal(t, 0, testutil.CollectAndCount(l.m.KnownGoodAdded))
+}

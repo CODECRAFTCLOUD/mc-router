@@ -125,9 +125,10 @@ func challengeable(src string, srcOK bool) bool {
 }
 
 // mint records src as known-good, in the background, when its session began at
-// least 10 minutes ago on a route that still mints for the same server.
+// least 10 minutes ago on a route that still mints for the same server, and
+// the server was not under attack during it (DEVIATIONS #1961).
 func (b *botJoin) mint(ctx context.Context, routes IRoutes, resolvedHost, serverID, src string, began time.Time) {
-	if b.now().Sub(began) < knownGoodSession {
+	if b.now().Sub(began) < knownGoodSession || b.guard.AttackDuring(serverID, began) {
 		return
 	}
 	if id, mint := routes.GetBotGuardInfo(resolvedHost); !mint || id != serverID {

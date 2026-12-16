@@ -1168,3 +1168,14 @@ func TestRelayDoesNotMintAfterARevoke(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	assert.Empty(t, mr.Keys(), "no kg: write for a revoked server")
 }
+
+// DEVIATIONS #1961: a session that overlaps an attack mints nothing.
+func TestRelayDoesNotMintAfterAnAttack(t *testing.T) {
+	bds := startBDS(t)
+	r, bot, mr, _ := newMintRelay(t)
+	mintSession(t, r, bds, "a:1", "srv-1", "203.0.113.1", true, 11*time.Minute)
+	bot.Guard.ForceAttackForTest("srv-1")
+	r.closeAll()
+	time.Sleep(100 * time.Millisecond)
+	assert.Empty(t, mr.Keys(), "no kg: write for a session under attack")
+}

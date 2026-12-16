@@ -1456,3 +1456,25 @@ func TestModeThrottledOfflineAfterOnlineRearmsTheHold(t *testing.T) {
 		assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"), "fails=%v: 30 min later", fails)
 	}
 }
+
+// DEVIATIONS #1961: a session that overlaps an attack never mints known-good,
+// whether the attack is still on or ended before the session did.
+func TestGuardAttackDuring(t *testing.T) {
+	f, mr := newGuard(t)
+	f.warm(t, gid)
+	before := f.clk.now()
+	f.second(t)
+	assert.False(t, f.g.AttackDuring(gid, before), "no attack yet")
+
+	f.g.ForceAttackForTest(gid)
+	f.second(t)
+	assert.True(t, f.g.AttackDuring(gid, before), "an attack that is on")
+
+	setClear(t, mr, gid, f.clk.now())
+	f.g.poll(t.Context())
+	require.False(t, f.g.UnderAttack(gid))
+	f.second(t)
+	assert.True(t, f.g.AttackDuring(gid, before), "an attack that ended during the session")
+	assert.False(t, f.g.AttackDuring(gid, f.clk.now()), "a session that began after it ended")
+	assert.False(t, f.g.AttackDuring("srv-unknown", before), "a server this replica never saw")
+}
