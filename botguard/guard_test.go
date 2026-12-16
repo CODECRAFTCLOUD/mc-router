@@ -2,6 +2,7 @@ package botguard
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"strconv"
@@ -1625,4 +1626,66 @@ func TestGuardRetriesAFailedAttackSeenWrite(t *testing.T) {
 	a.g.save(t.Context())
 	b := newGuardOn(t, mr, "node-b", a.clk.now(), false)
 	assert.True(t, b.g.AttackDuring(t.Context(), gid, began))
+}
+
+// Re-review N1 (R4): a replica with an entry followed another replica's attack,
+// and that replica vanished before it recorded the end (a pod roll or crash):
+// only this replica's own stamp of the shared attack covers the session.
+func TestAttackDuringASharedAttackWhoseWriterVanished(t *testing.T) {
+	a, mr := attackingReplica(t)
+	b := sharedReplica(t, mr, a.clk.now())
+	b.g.save(t.Context())
+	require.True(t, b.g.UnderAttack(gid))
+	b.clk.advance(2 * time.Second)
+	began := b.clk.now()
+	b.second(t)
+	mr.Del(sharedKey) // A is gone: its key lapses, its end was never recorded
+	b.clk.advance(30 * time.Second)
+	b.g.save(t.Context())
+	require.False(t, b.g.UnderAttack(gid))
+	assert.True(t, b.g.AttackDuring(t.Context(), gid, began))
+}
+
+// Re-review N1 (R5): an attack restored from the saved state that started after
+// the session began counts even when its record was lost.
+func TestAttackDuringARestoredStartWithNoRecord(t *testing.T) {
+	mr := miniredis.RunT(t)
+	began, start := t0, t0.Add(time.Minute)
+	b, _ := json.Marshal(savedState{Since: start.UnixMilli(), Saved: start.Add(5 * time.Minute).UnixMilli(), M: true})
+	require.NoError(t, mr.Set("state:mc-router:node-a:"+gid, string(b)))
+	f := newGuardOn(t, mr, "node-a", t0.Add(10*time.Minute), false)
+	f.g.Track(gid)
+	require.NoError(t, f.g.Reload(t.Context()))
+	f.second(t)
+	require.False(t, f.g.UnderAttack(gid))
+	require.False(t, mr.Exists(seenKey))
+	assert.True(t, f.g.AttackDuring(t.Context(), gid, began))
+}
+
+// Controller ruling RA: kg: is shared by both routers and a crossplay server
+// routes on both under one id, so an attack either router recorded stops the
+// mint on both.
+func TestAttackDuringReadsBothRoutersRecords(t *testing.T) {
+	for _, writerNetherNet := range []bool{true, false} {
+		mr := miniredis.RunT(t)
+		w := newGuardOn(t, mr, "node-a", t0, writerNetherNet)
+		w.g.ForceAttackForTest(gid)
+		require.NoError(t, w.g.save(t.Context()))
+		r := newGuardOn(t, mr, "node-b", t0.Add(time.Second), !writerNetherNet)
+		assert.True(t, r.g.AttackDuring(t.Context(), gid, t0), "writer on NetherNet: %v", writerNetherNet)
+		assert.False(t, r.g.AttackDuring(t.Context(), gid, t0.Add(time.Millisecond)), "a later session mints")
+	}
+}
+
+// Re-review N6: a failed save names each write that failed, so the handover's
+// warning tells a lost state write from a lost attack record.
+func TestGuardSaveNowNamesTheFailedWrites(t *testing.T) {
+	f, mr := newGuard(t)
+	f.warm(t, gid)
+	f.g.ForceAttackForTest(gid)
+	mr.SetError("LOADING")
+	err := f.g.SaveNow(t.Context())
+	for _, w := range []string{"the state write", "the shared attack write", "the attack record write"} {
+		assert.ErrorContains(t, err, w)
+	}
 }

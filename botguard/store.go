@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,7 +18,7 @@ const (
 	markTimeout       = 500 * time.Millisecond // MarkKnownGood (at session end) and writeMode: off the join path
 	knownGoodCacheTTL = 60 * time.Second
 	knownGoodTTL      = 14 * 24 * time.Hour
-	attackSeenTTL     = 7 * 24 * time.Hour // atkseen:<router>:<id>: longer than any session that could mint
+	attackSeenTTL     = 7 * 24 * time.Hour // atkseen:<router>:<id>; a session longer than this can mint past an attack (accepted)
 	xuidKeyTTL        = 2 * time.Minute
 	rejoinWait        = 5 * time.Second
 	rejoinWindow      = 10 * time.Minute
@@ -29,9 +30,10 @@ const (
 )
 
 // Store is the router state store (a dedicated Dragonfly). Every call has a
-// 20 ms budget (MarkKnownGood, which runs when a session ends, 500 ms); callers
-// fail open on any error. Errors are counted in
-// state_store_errors_total once a Guard is built on the store with New.
+// 20 ms budget (the calls made when a session ends, 500 ms); callers fail open
+// on any error, except the attack record read, which fails closed: no
+// known-good mint. Errors are counted in state_store_errors_total once a Guard
+// is built on the store with New.
 type Store struct {
 	c       *redis.Client
 	m       *Metrics      // set by New
@@ -98,7 +100,11 @@ func (s *Store) done(op string, err error) error {
 	}
 	now := time.Now().UnixNano()
 	if last := s.loggedAt.Load(); now-last >= int64(errorLogEvery) && s.loggedAt.CompareAndSwap(last, now) {
-		logrus.WithError(err).WithField("op", op).Warn("botguard: router state store unavailable; failing open")
+		msg := "botguard: router state store unavailable; failing open"
+		if op == attackSeenRead {
+			msg = "botguard: router state store unavailable; failing closed: no known-good mint"
+		}
+		logrus.WithError(err).WithField("op", op).Warn(msg)
 	}
 	return err
 }
@@ -165,16 +171,30 @@ func (s *Store) MarkKnownGood(ctx context.Context, source, serverID string) (add
 	return false, err
 }
 
-// attackSeen reads an atkseen:<router>:<id> record (unix ms); 0 when missing.
-// It runs when a session ends, off the join path, so it gets 500 ms.
-func (s *Store) attackSeen(ctx context.Context, key string) (ms int64, err error) {
+const attackSeenRead = "attack_seen_read"
+
+// attackSeen reads atkseen:<router>:<id> records (unix ms) in one MGET and
+// returns the latest; 0 when every key is missing. It runs when a session
+// ends, off the join path, so it gets 500 ms.
+func (s *Store) attackSeen(ctx context.Context, keys []string) (latest int64, err error) {
 	ctx, cancel := context.WithTimeout(ctx, max(s.timeout, markTimeout))
 	defer cancel()
-	ms, err = s.c.Get(ctx, key).Int64()
-	if err = s.done("attack_seen_read", err); errors.Is(err, redis.Nil) {
-		return 0, nil
+	vs, err := s.c.MGet(ctx, keys...).Result()
+	if err = s.done(attackSeenRead, err); err != nil {
+		return 0, err
 	}
-	return ms, err
+	for _, v := range vs {
+		if v == nil {
+			continue
+		}
+		raw, _ := v.(string)
+		ms, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("an unreadable attack record %q: %w", raw, err)
+		}
+		latest = max(latest, ms)
+	}
+	return latest, nil
 }
 
 // XUIDJoin counts one verified join of xuid on serverID in now's minute

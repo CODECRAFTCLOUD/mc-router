@@ -859,10 +859,13 @@ func TestBotJoinNoMintWhenAttackDuringSession(t *testing.T) {
 	require.Equal(t, backendHi, reply(conn), "the session is open before the attack")
 	l.guard.ForceAttackForTest(botID)
 	l.clk.advance(10 * time.Minute)
+	before := l.mr.CommandCount()
 	require.NoError(t, conn.Close())
 	require.Eventually(t, func() bool { return atomic.LoadInt32(&l.c.totalActiveConnections) == 0 },
 		3*time.Second, 10*time.Millisecond, "the session ended")
-	assert.Never(t, func() bool { return l.mr.Exists("kg:" + botSrc) }, 300*time.Millisecond, 10*time.Millisecond)
+	// the attack seen here stops the mint before its first store call, the record read
+	assert.Never(t, func() bool { return l.mr.CommandCount() > before }, 300*time.Millisecond, 5*time.Millisecond,
+		"the mint reached the store")
 	assert.Equal(t, 0, testutil.CollectAndCount(l.m.KnownGoodAdded))
 }
 
@@ -879,14 +882,18 @@ func TestBotJoinNoMintWhenAnAttackEndedDuringSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { l.guard.Run(ctx); close(done) }()
-	t.Cleanup(func() { cancel(); <-done })
 	require.Eventually(t, func() bool { return !l.guard.UnderAttack(botID) }, 3*time.Second, 10*time.Millisecond,
 		"the clear ended the attack")
+	cancel()
+	<-done // the guard's own store calls end here
 
 	l.clk.advance(10 * time.Minute)
+	before := l.mr.CommandCount()
 	require.NoError(t, conn.Close())
 	require.Eventually(t, func() bool { return atomic.LoadInt32(&l.c.totalActiveConnections) == 0 },
 		3*time.Second, 10*time.Millisecond, "the session ended")
-	assert.Never(t, func() bool { return l.mr.Exists("kg:" + botSrc) }, 300*time.Millisecond, 10*time.Millisecond)
+	// the attack this replica saw stops the mint before its first store call, the record read
+	assert.Never(t, func() bool { return l.mr.CommandCount() > before }, 300*time.Millisecond, 5*time.Millisecond,
+		"the mint reached the store")
 	assert.Equal(t, 0, testutil.CollectAndCount(l.m.KnownGoodAdded))
 }

@@ -1177,8 +1177,11 @@ func TestRelayDoesNotMintAfterAnAttack(t *testing.T) {
 	r, bot, mr, _ := newMintRelay(t)
 	mintSession(t, r, bds, "a:1", "srv-1", "203.0.113.1", true, 11*time.Minute)
 	bot.Guard.ForceAttackForTest("srv-1")
+	before := mr.CommandCount()
 	r.closeAll()
-	time.Sleep(100 * time.Millisecond)
+	// the attack seen here stops the mint before its first store call, the record read
+	assert.Never(t, func() bool { return mr.CommandCount() > before }, 300*time.Millisecond, 5*time.Millisecond,
+		"the mint reached the store")
 	assert.Empty(t, mr.Keys(), "no kg: write for a session under attack")
 }
 
@@ -1200,8 +1203,11 @@ func TestRelayDoesNotMintAfterAnotherNodesAttack(t *testing.T) {
 	other.SaveForTest(t.Context())
 	require.False(t, bot.Guard.UnderAttack("srv-1"), "this relay's guard never saw the attack")
 
+	before := mr.CommandCount()
 	r.closeAll()
-	time.Sleep(100 * time.Millisecond)
+	require.Eventually(t, func() bool { return mr.CommandCount() > before }, 3*time.Second, 5*time.Millisecond,
+		"the mint read the attack records")
+	assert.Never(t, func() bool { return mr.Exists("kg:203.0.113.1") }, 100*time.Millisecond, 5*time.Millisecond)
 	assert.False(t, mr.Exists("kg:203.0.113.1"), "no kg: write for a session that overlapped the attack")
 	assert.Zero(t, testutil.ToFloat64(bot.Metrics.KnownGoodAdded.WithLabelValues("srv-1")))
 }

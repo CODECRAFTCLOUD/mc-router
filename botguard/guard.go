@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -353,8 +354,9 @@ func (g *Guard) UnderAttack(serverID string) bool {
 // AttackDuring reports whether serverID was under attack at any time since
 // began: now, or when this replica last saw one, or by an attack that started
 // since (the restored start, for a session handed over across a router
-// upgrade), or as recorded in the store by any replica of this router, this
-// process before a handover included. A session that overlaps an attack never
+// upgrade), or as recorded in the store by any replica of either router, this
+// process before a handover included: kg: is shared by both routers, and a
+// crossplay server routes on both under one id. A session that overlaps an attack never
 // mints known-good: a bot that joined before the detector fired must not leave
 // with a pass (DEVIATIONS #1961). It reads the store, so it runs off the join
 // path; a store error answers true (a pass is a bonus, a wrong pass the bug).
@@ -362,7 +364,11 @@ func (g *Guard) AttackDuring(ctx context.Context, serverID string, began time.Ti
 	if g.UnderAttack(serverID) || g.attackSeenSince(serverID, began) {
 		return true
 	}
-	ms, err := g.st.attackSeen(ctx, g.attackSeenKey(serverID))
+	keys := make([]string, len(attackRecordRouters))
+	for i, r := range attackRecordRouters {
+		keys[i] = "atkseen:" + r + ":" + serverID
+	}
+	ms, err := g.st.attackSeen(ctx, keys)
 	return err != nil || ms >= began.UnixMilli()
 }
 
@@ -453,6 +459,9 @@ func (g *Guard) stateKey(id string) string {
 func (g *Guard) attackKey(id string) string {
 	return "attack:" + g.cfg.Router + ":" + id
 }
+
+// attackRecordRouters are the Config.Router values whose attack records a mint reads.
+var attackRecordRouters = [...]string{"mc-router", "nethernet"}
 
 func (g *Guard) attackSeenKey(id string) string {
 	return "atkseen:" + g.cfg.Router + ":" + id
@@ -666,15 +675,20 @@ func (g *Guard) save(ctx context.Context) error {
 	g.mu.Unlock()
 	var werr error
 	if len(kv) > 0 {
-		werr = g.st.setAll(ctx, "save", kv, stateTTL)
+		if err := g.st.setAll(ctx, "save", kv, stateTTL); err != nil {
+			werr = fmt.Errorf("the state write: %w", err)
+		}
 	}
 	if len(attacks) > 0 {
-		werr = errors.Join(werr, g.st.setAll(ctx, "shared_attack_write", attacks, sharedAttackTTL))
+		if err := g.st.setAll(ctx, "shared_attack_write", attacks, sharedAttackTTL); err != nil {
+			werr = errors.Join(werr, fmt.Errorf("the shared attack write: %w", err))
+		}
 	}
 	var serr error
 	if len(seen) > 0 {
-		serr = g.st.setAll(ctx, "attack_seen_write", seen, attackSeenTTL)
-		werr = errors.Join(werr, serr)
+		if serr = g.st.setAll(ctx, "attack_seen_write", seen, attackSeenTTL); serr != nil {
+			werr = errors.Join(werr, fmt.Errorf("the attack record write: %w", serr))
+		}
 	}
 	g.mu.Lock()
 	for id, at := range seenAt {
@@ -757,7 +771,7 @@ func (g *Guard) periodicSave(ctx context.Context) {
 // with nothing saved keeps the lazy restore on its first join.
 func (g *Guard) Reload(ctx context.Context) error {
 	if err := g.poll(ctx); err != nil {
-		return err
+		return fmt.Errorf("the settings read: %w", err)
 	}
 	g.mu.Lock()
 	var ids []string
@@ -774,7 +788,7 @@ func (g *Guard) Reload(ctx context.Context) error {
 		}
 		vs, err := g.st.mget(ctx, "restore", keys)
 		if err != nil {
-			return err
+			return fmt.Errorf("the state read: %w", err)
 		}
 		g.mu.Lock()
 		for i, id := range ids {

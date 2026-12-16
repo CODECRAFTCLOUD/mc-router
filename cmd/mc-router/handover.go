@@ -141,7 +141,7 @@ func handOver(ctx context.Context, s *server.Server, cfg *CliConfig) (string, er
 	if g := s.Guard(); g != nil {
 		sctx, cancel := context.WithTimeout(ctx, storeTimeout)
 		if err := g.SaveNow(sctx); err != nil {
-			logrus.WithError(err).Warn("handover: could not save the bot-join state; the next process restores the last periodic save")
+			logrus.WithError(err).Warn("handover: a bot-join store write failed (the error names it); a lost state write means the next process restores the last periodic save")
 		}
 		cancel()
 	}
@@ -530,7 +530,7 @@ func adopt(ctx context.Context, cfg *CliConfig, fd int, wg *sync.WaitGroup) *ser
 		if g := s.Guard(); g != nil {
 			rctx, cancel := context.WithTimeout(ctx, storeTimeout)
 			if err := g.Reload(rctx); err != nil {
-				logrus.WithError(err).Warn("handover: could not reload the bot-join state; it restores on each server's first join")
+				logrus.WithError(err).Warn("handover: a bot-join reload step failed (the error names it); state not restored here restores on each server's first join")
 			}
 			cancel()
 		}
