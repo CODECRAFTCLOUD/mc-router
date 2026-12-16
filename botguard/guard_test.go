@@ -1464,17 +1464,17 @@ func TestGuardAttackDuring(t *testing.T) {
 	f.warm(t, gid)
 	before := f.clk.now()
 	f.second(t)
-	assert.False(t, f.g.AttackDuring(gid, before), "no attack yet")
+	assert.False(t, f.g.AttackDuring(t.Context(), gid, before), "no attack yet")
 
 	f.g.ForceAttackForTest(gid)
 	f.second(t)
-	assert.True(t, f.g.AttackDuring(gid, before), "an attack that is on")
+	assert.True(t, f.g.AttackDuring(t.Context(), gid, before), "an attack that is on")
 
 	setClear(t, mr, gid, f.clk.now())
 	f.g.poll(t.Context())
 	require.False(t, f.g.UnderAttack(gid))
 	f.second(t)
-	assert.True(t, f.g.AttackDuring(gid, before), "an attack that ended during the session")
-	assert.False(t, f.g.AttackDuring(gid, f.clk.now()), "a session that began after it ended")
-	assert.False(t, f.g.AttackDuring("srv-unknown", before), "a server this replica never saw")
+	assert.True(t, f.g.AttackDuring(t.Context(), gid, before), "an attack that ended during the session")
+	assert.False(t, f.g.AttackDuring(t.Context(), gid, f.clk.now()), "a session that began after it ended")
+	assert.False(t, f.g.AttackDuring(t.Context(), "srv-unknown", before), "a server this replica never saw")
 }

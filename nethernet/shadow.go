@@ -79,11 +79,10 @@ func shadowResult(err error) string {
 // mint records a session's source as known-good when the session was bound,
 // stayed open at least knownGoodSession, its server mints now (its current
 // route, so a revoke during the session stops the mint) and its source may be
-// known-good. The store write runs off the caller's lock.
-// A session that overlapped an attack never mints (DEVIATIONS #1961).
+// known-good. A session that overlapped an attack never mints (DEVIATIONS
+// #1961). The attack check and the store write run off the caller's lock.
 func (b *BotJoin) mint(s Session, bound bool, created time.Time) {
-	if b == nil || !bound || s.ServerID == "" || time.Since(created) < knownGoodSession || !b.routes.mints(s.ServerID) ||
-		b.Guard.AttackDuring(s.ServerID, created) {
+	if b == nil || !bound || s.ServerID == "" || time.Since(created) < knownGoodSession || !b.routes.mints(s.ServerID) {
 		return
 	}
 	src, ok := botguard.Source(s.SignalIP, s.SignalIPTrusted)
@@ -91,7 +90,11 @@ func (b *BotJoin) mint(s Session, bound bool, created time.Time) {
 		return
 	}
 	go func() {
-		added, err := b.Store.MarkKnownGood(context.Background(), src, s.ServerID)
+		ctx := context.Background()
+		if b.Guard.AttackDuring(ctx, s.ServerID, created) {
+			return
+		}
+		added, err := b.Store.MarkKnownGood(ctx, src, s.ServerID)
 		if err == nil && added {
 			b.Metrics.KnownGoodAdded.WithLabelValues(s.ServerID).Inc()
 		}

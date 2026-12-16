@@ -128,7 +128,7 @@ func challengeable(src string, srcOK bool) bool {
 // least 10 minutes ago on a route that still mints for the same server, and
 // the server was not under attack during it (DEVIATIONS #1961).
 func (b *botJoin) mint(ctx context.Context, routes IRoutes, resolvedHost, serverID, src string, began time.Time) {
-	if b.now().Sub(began) < knownGoodSession || b.guard.AttackDuring(serverID, began) {
+	if b.now().Sub(began) < knownGoodSession {
 		return
 	}
 	if id, mint := routes.GetBotGuardInfo(resolvedHost); !mint || id != serverID {
@@ -136,7 +136,11 @@ func (b *botJoin) mint(ctx context.Context, routes IRoutes, resolvedHost, server
 	}
 	go func() {
 		// the session may have ended because the router is stopping
-		if added, _ := b.store.MarkKnownGood(context.WithoutCancel(ctx), src, serverID); added {
+		ctx := context.WithoutCancel(ctx)
+		if b.guard.AttackDuring(ctx, serverID, began) {
+			return
+		}
+		if added, _ := b.store.MarkKnownGood(ctx, src, serverID); added {
 			b.m.KnownGoodAdded.WithLabelValues(serverID).Inc()
 		}
 	}()

@@ -350,7 +350,7 @@ func (g *Guard) UnderAttack(serverID string) bool {
 // restored start, for a session handed over across a router upgrade). A session
 // that overlaps an attack never mints known-good: a bot that joined before the
 // detector fired must not leave with a pass (DEVIATIONS #1961).
-func (g *Guard) AttackDuring(serverID string, began time.Time) bool {
+func (g *Guard) AttackDuring(ctx context.Context, serverID string, began time.Time) bool {
 	if g.UnderAttack(serverID) {
 		return true
 	}
