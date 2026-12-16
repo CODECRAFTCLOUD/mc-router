@@ -95,8 +95,13 @@ type server struct {
 	startedDown bool                // the current attack started while the store was down
 	retry       bool                // the restore read failed: retry it each tick until the start warm-up ends
 	shared      bool                // another node's attack:<router>:<id> is newer than the clear
-	attackSeen  time.Time           // the last tick that saw an attack here or shared (zero: none)
+	attackSeen  time.Time           // the last time this replica saw an attack here or shared (zero: none)
+	seenHere    time.Time           // the last time this replica's own detector saw an attack (zero: none)
+	seenWrote   time.Time           // seenHere as of the last successful atkseen:<router>:<id> write
 }
+
+// sawLocalAttack stamps an attack of this replica's own detector seen at now.
+func (sv *server) sawLocalAttack(now time.Time) { sv.attackSeen, sv.seenHere = now, now }
 
 // routedServer is the shared attack state of a routed server, kept apart from
 // the detector so a server with no join on this replica still follows it.
@@ -346,14 +351,22 @@ func (g *Guard) UnderAttack(serverID string) bool {
 }
 
 // AttackDuring reports whether serverID was under attack at any time since
-// began: now, or on a tick since, or by an attack that started since (the
-// restored start, for a session handed over across a router upgrade). A session
-// that overlaps an attack never mints known-good: a bot that joined before the
-// detector fired must not leave with a pass (DEVIATIONS #1961).
+// began: now, or when this replica last saw one, or by an attack that started
+// since (the restored start, for a session handed over across a router
+// upgrade), or as recorded in the store by any replica of this router, this
+// process before a handover included. A session that overlaps an attack never
+// mints known-good: a bot that joined before the detector fired must not leave
+// with a pass (DEVIATIONS #1961). It reads the store, so it runs off the join
+// path; a store error answers true (a pass is a bonus, a wrong pass the bug).
 func (g *Guard) AttackDuring(ctx context.Context, serverID string, began time.Time) bool {
-	if g.UnderAttack(serverID) {
+	if g.UnderAttack(serverID) || g.attackSeenSince(serverID, began) {
 		return true
 	}
+	ms, err := g.st.attackSeen(ctx, g.attackSeenKey(serverID))
+	return err != nil || ms >= began.UnixMilli()
+}
+
+func (g *Guard) attackSeenSince(serverID string, began time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	sv, ok := g.servers[serverID]
@@ -441,6 +454,10 @@ func (g *Guard) attackKey(id string) string {
 	return "attack:" + g.cfg.Router + ":" + id
 }
 
+func (g *Guard) attackSeenKey(id string) string {
+	return "atkseen:" + g.cfg.Router + ":" + id
+}
+
 func (g *Guard) tick(ctx context.Context) {
 	now := g.cfg.Now()
 	g.restorePending(ctx, now)
@@ -488,7 +505,9 @@ func (g *Guard) tick(ctx context.Context) {
 		if sv.det.attack {
 			g.m.attackSeconds.WithLabelValues(id).Inc()
 		}
-		if sv.det.attack || sv.shared {
+		if sv.det.attack || was { // was: an attack that ended in this second was on until now
+			sv.sawLocalAttack(now)
+		} else if sv.shared {
 			sv.attackSeen = now
 		}
 		g.setAttackGaugesLocked(id, sv, g.labelDown)
@@ -562,7 +581,7 @@ func (g *Guard) restorePending(ctx context.Context, now time.Time) {
 			if raw, ok := vs[i].(string); ok {
 				restoreLocked(sv, raw, now)
 			}
-			applyClearLocked(sv, vs[len(ids)+i])
+			applyClearLocked(sv, vs[len(ids)+i], now)
 		}
 		// the entry is ready now: carry over the shared attack read while it was
 		// routed only. Only on this step: once ready, save keeps sv.shared fresh
@@ -591,8 +610,8 @@ func restoreLocked(sv *server, raw string, now time.Time) {
 }
 
 // applyClearLocked applies an admin-clear stamp (unix ms) newer than the last
-// one this server applied.
-func applyClearLocked(sv *server, v any) {
+// one this server applied. An attack it ends was on until now.
+func applyClearLocked(sv *server, v any, now time.Time) {
 	raw, ok := v.(string)
 	if !ok {
 		return
@@ -602,17 +621,24 @@ func applyClearLocked(sv *server, v any) {
 		return
 	}
 	sv.cleared = stamp
+	if sv.det.attack {
+		sv.sawLocalAttack(now)
+	}
 	sv.det.clear()
 	sv.shared = false
 }
 
-// save writes each server's state and, for a local attack, the shared
-// attack key; then it reads the shared attack key of every server it has a
-// detector for or a route to, with the clear stamp of those it has no
-// detector for, in one MGET. It returns the error of a failed write.
+// save writes each server's state and, for a local attack, the shared attack
+// key and the save's time at atkseen:<router>:<id> (once more after the attack
+// ended, so any replica and any later process can tell a past attack from a
+// session's start: DEVIATIONS #1961); then it reads the shared attack key of
+// every server it has a detector for or a route to, with the clear stamp of
+// those it has no detector for, in one MGET. It returns the error of a failed
+// write.
 func (g *Guard) save(ctx context.Context) error {
 	now := g.cfg.Now().UnixMilli()
-	kv, attacks := map[string][]byte{}, map[string][]byte{}
+	kv, attacks, seen := map[string][]byte{}, map[string][]byte{}, map[string][]byte{}
+	seenAt := map[string]time.Time{} // the seenHere each atkseen write carries
 	var ids []string
 	g.mu.Lock()
 	for id, sv := range g.servers {
@@ -623,6 +649,10 @@ func (g *Guard) save(ctx context.Context) error {
 		ids = append(ids, id)
 		if d.attack {
 			attacks[g.attackKey(id)] = []byte(strconv.FormatInt(d.since.UnixMilli(), 10) + ":" + g.cfg.Node)
+		}
+		if d.attack || sv.seenHere.After(sv.seenWrote) {
+			seen[g.attackSeenKey(id)] = []byte(strconv.FormatInt(now, 10))
+			seenAt[id] = sv.seenHere
 		}
 		if d.warm > 0 {
 			continue // no baselines yet: a restore must start warm-up again
@@ -641,7 +671,17 @@ func (g *Guard) save(ctx context.Context) error {
 	if len(attacks) > 0 {
 		werr = errors.Join(werr, g.st.setAll(ctx, "shared_attack_write", attacks, sharedAttackTTL))
 	}
+	var serr error
+	if len(seen) > 0 {
+		serr = g.st.setAll(ctx, "attack_seen_write", seen, attackSeenTTL)
+		werr = errors.Join(werr, serr)
+	}
 	g.mu.Lock()
+	for id, at := range seenAt {
+		if sv, ok := g.servers[id]; ok && serr == nil { // a failed write is retried at the next save
+			sv.seenWrote = at
+		}
+	}
 	var routedOnly []string // routed ids with no ready detector entry
 	for id := range g.routed {
 		if sv, ok := g.servers[id]; !ok || sv.pending {
@@ -838,11 +878,12 @@ func (g *Guard) poll(ctx context.Context) error {
 	if err != nil {
 		return readErr
 	}
+	now := g.cfg.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for i, id := range ids {
 		if sv, ok := g.servers[id]; ok {
-			applyClearLocked(sv, vs[i])
+			applyClearLocked(sv, vs[i], now)
 		}
 	}
 	return readErr

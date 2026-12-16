@@ -17,6 +17,7 @@ const (
 	markTimeout       = 500 * time.Millisecond // MarkKnownGood (at session end) and writeMode: off the join path
 	knownGoodCacheTTL = 60 * time.Second
 	knownGoodTTL      = 14 * 24 * time.Hour
+	attackSeenTTL     = 7 * 24 * time.Hour // atkseen:<router>:<id>: longer than any session that could mint
 	xuidKeyTTL        = 2 * time.Minute
 	rejoinWait        = 5 * time.Second
 	rejoinWindow      = 10 * time.Minute
@@ -162,6 +163,18 @@ func (s *Store) MarkKnownGood(ctx context.Context, source, serverID string) (add
 		return true, nil
 	}
 	return false, err
+}
+
+// attackSeen reads an atkseen:<router>:<id> record (unix ms); 0 when missing.
+// It runs when a session ends, off the join path, so it gets 500 ms.
+func (s *Store) attackSeen(ctx context.Context, key string) (ms int64, err error) {
+	ctx, cancel := context.WithTimeout(ctx, max(s.timeout, markTimeout))
+	defer cancel()
+	ms, err = s.c.Get(ctx, key).Int64()
+	if err = s.done("attack_seen_read", err); errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
+	return ms, err
 }
 
 // XUIDJoin counts one verified join of xuid on serverID in now's minute

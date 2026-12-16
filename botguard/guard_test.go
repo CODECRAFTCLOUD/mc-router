@@ -1478,3 +1478,151 @@ func TestGuardAttackDuring(t *testing.T) {
 	assert.False(t, f.g.AttackDuring(t.Context(), gid, f.clk.now()), "a session that began after it ended")
 	assert.False(t, f.g.AttackDuring(t.Context(), "srv-unknown", before), "a server this replica never saw")
 }
+
+const seenKey = "atkseen:mc-router:" + gid
+
+func msValue(at time.Time) string { return strconv.FormatInt(at.UnixMilli(), 10) }
+
+// DEVIATIONS #1961: a replica records an attack its own detector sees, for 7
+// days, at each save; a replica that only follows another's attack writes nothing.
+func TestGuardRecordsAnAttackItSees(t *testing.T) {
+	a, mr := attackingReplica(t)
+	v, _ := mr.Get(seenKey)
+	assert.Equal(t, msValue(a.clk.now()), v, "the save's time, unix ms")
+	assert.Equal(t, 7*24*time.Hour, mr.TTL(seenKey))
+
+	mr.Del(seenKey)
+	b := sharedReplica(t, mr, a.clk.now())
+	b.g.save(t.Context())
+	require.True(t, b.g.UnderAttack(gid))
+	b.second(t)
+	b.g.save(t.Context())
+	assert.False(t, mr.Exists(seenKey), "B followed A's attack and records nothing of its own")
+}
+
+// Review I1: another replica's attack that ended during the session, read
+// from the store by a replica with no detector entry for the server.
+func TestAttackDuringAnotherReplicasAttackOnAReplicaWithNoEntry(t *testing.T) {
+	a, mr := newGuard(t)
+	a.warm(t, gid)
+	b := newGuardOn(t, mr, "node-b", a.clk.now(), false)
+	b.g.Track(gid)
+	began := b.clk.now()
+	a.g.ForceAttackForTest(gid)
+	a.second(t)
+	a.g.save(t.Context())
+	b.g.SaveForTest(t.Context())
+	require.True(t, b.g.UnderAttack(gid))
+	mr.Del(sharedKey)
+	b.clk.advance(time.Minute)
+	b.g.SaveForTest(t.Context())
+	require.False(t, b.g.UnderAttack(gid), "A's attack is over")
+	require.NotContains(t, b.g.servers, gid, "B has no detector entry for the server")
+	assert.True(t, b.g.AttackDuring(t.Context(), gid, began))
+}
+
+// Review I2: an attack already on when the session began, and over before an
+// in-place handover, still counts in the next process.
+func TestAttackDuringSurvivesAHandover(t *testing.T) {
+	a, mr := newGuard(t)
+	a.warm(t, gid)
+	a.g.ForceAttackForTest(gid)
+	a.second(t)
+	a.clk.advance(5 * time.Second)
+	began := a.clk.now()
+	for i := 1; a.g.UnderAttack(gid); i++ {
+		a.second(t)
+		if i%10 == 0 {
+			a.g.periodicSave(t.Context())
+		}
+	}
+	a.second(t)
+	require.True(t, a.g.AttackDuring(t.Context(), gid, began), "the old process remembers")
+	require.NoError(t, a.g.SaveNow(t.Context()))
+
+	next := newGuardOn(t, mr, "node-a", a.clk.now().Add(time.Second), false)
+	next.g.Track(gid)
+	require.NoError(t, next.g.Reload(t.Context()))
+	next.second(t)
+	assert.True(t, next.g.AttackDuring(t.Context(), gid, began))
+}
+
+// A session that began after the recorded attack overlaps nothing; one that
+// began at the recorded time does.
+func TestAttackDuringASessionAfterTheRecordedAttack(t *testing.T) {
+	a, mr := attackingReplica(t)
+	b := newGuardOn(t, mr, "node-b", a.clk.now().Add(time.Second), false)
+	assert.False(t, b.g.AttackDuring(t.Context(), gid, a.clk.now().Add(time.Millisecond)))
+	assert.True(t, b.g.AttackDuring(t.Context(), gid, a.clk.now()))
+}
+
+// A store read error skips the mint (a pass is a bonus, a wrong pass is the
+// bug), and is counted.
+func TestAttackDuringStoreErrorSkipsTheMint(t *testing.T) {
+	mr := miniredis.RunT(t)
+	b := newGuardOn(t, mr, "node-b", t0, false)
+	mr.SetError("LOADING")
+	assert.True(t, b.g.AttackDuring(t.Context(), gid, t0))
+	assert.Equal(t, 1.0, testutil.ToFloat64(b.m.storeErrors.WithLabelValues("attack_seen_read")))
+}
+
+// An attack that ends between two saves is recorded at the next one, so a
+// session that began on another replica after the last save still counts.
+func TestAttackDuringAnAttackThatEndedBetweenSaves(t *testing.T) {
+	a, mr := attackingReplica(t)
+	a.clk.advance(5 * time.Second)
+	b := newGuardOn(t, mr, "node-b", a.clk.now(), false)
+	began := b.clk.now()
+	setClear(t, mr, gid, a.clk.now())
+	a.g.poll(t.Context())
+	require.False(t, a.g.UnderAttack(gid))
+	a.second(t)
+	a.g.save(t.Context())
+	assert.True(t, b.g.AttackDuring(t.Context(), gid, began))
+}
+
+// Review M1: a session that began in an attack's last second, after the last
+// tick that saw it, overlaps it, whether a clear or quiet seconds end it.
+func TestAttackDuringASessionInTheAttacksLastSecond(t *testing.T) {
+	t.Run("clear", func(t *testing.T) {
+		f, mr := newGuard(t)
+		f.warm(t, gid)
+		f.g.ForceAttackForTest(gid)
+		f.second(t)
+		f.clk.advance(500 * time.Millisecond)
+		began := f.clk.now()
+		setClear(t, mr, gid, f.clk.now())
+		f.g.poll(t.Context())
+		f.second(t)
+		require.False(t, mr.Exists(seenKey), "no save: the local check alone")
+		assert.True(t, f.g.AttackDuring(t.Context(), gid, began))
+	})
+	t.Run("quiet seconds", func(t *testing.T) {
+		f, mr := newGuard(t)
+		f.warm(t, gid)
+		f.g.ForceAttackForTest(gid)
+		last := f.clk.now()
+		for f.g.UnderAttack(gid) {
+			last = f.clk.now()
+			f.second(t)
+		}
+		require.False(t, mr.Exists(seenKey), "no save: the local check alone")
+		assert.True(t, f.g.AttackDuring(t.Context(), gid, last.Add(500*time.Millisecond)))
+	})
+}
+
+// A failed atkseen write after the attack ended is retried at the next save.
+func TestGuardRetriesAFailedAttackSeenWrite(t *testing.T) {
+	a, mr := attackingReplica(t)
+	a.clk.advance(5 * time.Second)
+	began := a.clk.now()
+	setClear(t, mr, gid, a.clk.now())
+	a.g.poll(t.Context())
+	mr.SetError("LOADING")
+	a.g.save(t.Context())
+	mr.SetError("")
+	a.clk.advance(10 * time.Second)
+	a.g.save(t.Context())
+	b := newGuardOn(t, mr, "node-b", a.clk.now(), false)
+	assert.True(t, b.g.AttackDuring(t.Context(), gid, began))
+}

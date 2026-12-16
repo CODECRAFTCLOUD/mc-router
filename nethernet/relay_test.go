@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/itzg/mc-router/botguard"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1178,4 +1180,28 @@ func TestRelayDoesNotMintAfterAnAttack(t *testing.T) {
 	r.closeAll()
 	time.Sleep(100 * time.Millisecond)
 	assert.Empty(t, mr.Keys(), "no kg: write for a session under attack")
+}
+
+// Review I1: a session bound on a relay whose guard never saw its server mints
+// nothing when another node recorded an attack on it during the session.
+func TestRelayDoesNotMintAfterAnotherNodesAttack(t *testing.T) {
+	bds := startBDS(t)
+	r, bot, mr, _ := newMintRelay(t)
+	mintSession(t, r, bds, "a:1", "srv-1", "203.0.113.1", true, 11*time.Minute)
+
+	c := redis.NewClient(&redis.Options{Addr: mr.Addr(), ContextTimeoutEnabled: true})
+	t.Cleanup(func() { _ = c.Close() })
+	st, err := botguard.NewStore(c)
+	require.NoError(t, err)
+	st.SetTimeoutForTest(time.Second)
+	other := botguard.New(botguard.Config{Router: "nethernet", Node: "node-b",
+		Defaults: botguard.LegacySettings(false, false, 6, 5, 0, 0)}, st, botguard.NewMetrics(prometheus.NewRegistry(), "nethernet", true))
+	other.ForceAttackForTest("srv-1")
+	other.SaveForTest(t.Context())
+	require.False(t, bot.Guard.UnderAttack("srv-1"), "this relay's guard never saw the attack")
+
+	r.closeAll()
+	time.Sleep(100 * time.Millisecond)
+	assert.False(t, mr.Exists("kg:203.0.113.1"), "no kg: write for a session that overlapped the attack")
+	assert.Zero(t, testutil.ToFloat64(bot.Metrics.KnownGoodAdded.WithLabelValues("srv-1")))
 }
