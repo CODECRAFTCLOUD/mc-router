@@ -1035,7 +1035,11 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 	if mint {
 		facts.BotID, facts.BotSrc, facts.Began = botID, botSrc, c.bot.now()
 	}
-	if c.runCopyPhase(newSession(facts, frontendConn, backendConn, clientAddr, playerInfo, scalingTarget)) {
+	s := newSession(facts, frontendConn, backendConn, clientAddr, playerInfo, scalingTarget)
+	if botID != "" { // a join to a bot-guard route: learn the server's mode from its first packet
+		s.b2c.observe = c.bot.modeObserver(botID)
+	}
+	if c.runCopyPhase(s) {
 		return true
 	}
 	if mint {

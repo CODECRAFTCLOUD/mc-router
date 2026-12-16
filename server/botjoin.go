@@ -100,6 +100,18 @@ func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src, name 
 	return false
 }
 
+// modeObserver reports a fresh login session's mode verdict for serverID to
+// the guard; "none" is counted here, since ObserveMode ignores it.
+func (b *botJoin) modeObserver(serverID string) *loginReplyObserver {
+	return &loginReplyObserver{report: func(m botguard.Mode) {
+		if m == botguard.ModeUnknown {
+			b.m.ModeVerdicts.WithLabelValues(m.String()).Inc()
+			return
+		}
+		b.guard.ObserveMode(serverID, m)
+	}}
+}
+
 // challengeable reports whether src keys one client: a Source key, or a public
 // address that reached the router directly. Without a trusted PROXY header a
 // private or loopback address is a proxy's own (the relay's, when its header

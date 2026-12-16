@@ -57,6 +57,10 @@ type botLabOpts struct {
 	mint       bool
 	mitigation bool
 	untrusted  bool // the router does not trust the test client's PROXY header
+	// reply, when set, is what the backend sends instead of its Disconnect;
+	// hold, when set, is waited on before it does.
+	reply []byte
+	hold  chan struct{}
 }
 
 type botLab struct {
@@ -65,6 +69,7 @@ type botLab struct {
 	guard    *botguard.Guard
 	store    *botguard.Store
 	m        *botguard.Metrics
+	reg      *prometheus.Registry
 	mr       *miniredis.Miniredis
 	clk      *botClock
 	addr     string
@@ -90,7 +95,8 @@ func newBotLab(t *testing.T, o botLabOpts) *botLab {
 	l.store, err = botguard.NewStore(client)
 	require.NoError(t, err)
 	l.store.SetTimeoutForTest(time.Second)
-	l.m = botguard.NewMetrics(prometheus.NewRegistry(), "mc_router", false)
+	l.reg = prometheus.NewRegistry()
+	l.m = botguard.NewMetrics(l.reg, "mc_router", false)
 	l.guard = botguard.New(botguard.Config{Router: "mc-router", Node: "node-a", Now: l.clk.now,
 		Defaults: botguard.LegacySettings(o.mitigation, false, 6, 5, 0, 0)}, l.store, l.m)
 
@@ -115,7 +121,14 @@ func newBotLab(t *testing.T, o botLabOpts) *botLab {
 						return
 					}
 					l.accepted.Add(1)
-					_ = mcproto.WriteLoginDisconnect(conn, `{"text":"`+backendHi+`"}`)
+					if o.hold != nil {
+						<-o.hold
+					}
+					if o.reply != nil {
+						_, _ = conn.Write(o.reply)
+					} else {
+						_ = mcproto.WriteLoginDisconnect(conn, `{"text":"`+backendHi+`"}`)
+					}
 					_, _ = io.Copy(io.Discard, conn)
 				}()
 			}

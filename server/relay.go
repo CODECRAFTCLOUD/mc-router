@@ -25,6 +25,9 @@ type relayDir struct {
 	err    error // what Run returned; read only after done is closed
 	paused atomic.Bool
 	done   chan struct{}
+	// observe, when set, sees every read before it is written, and its eof the
+	// read error that ends the direction (not a pause: the session goes on elsewhere).
+	observe *loginReplyObserver
 }
 
 func newRelayDir(src, dst net.Conn) *relayDir {
@@ -51,16 +54,23 @@ func (r *relayDir) Run() (n int64, err error) {
 	for {
 		m, rerr := r.src.Read(buf)
 		if m > 0 {
+			if r.observe != nil {
+				r.observe.feed(buf[:m])
+			}
 			if n, err = r.write(buf[:m], n); err != nil {
 				return n, err
 			}
 		}
 		if rerr != nil {
+			paused := r.paused.Load() && errors.Is(rerr, os.ErrDeadlineExceeded)
+			if r.observe != nil && !paused {
+				r.observe.eof()
+			}
 			switch {
 			case errors.Is(rerr, io.EOF):
 				r.sawEOF = true
 				return n, nil
-			case r.paused.Load() && errors.Is(rerr, os.ErrDeadlineExceeded):
+			case paused:
 				return n, errPaused
 			default:
 				return n, rerr
