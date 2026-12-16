@@ -1,7 +1,9 @@
 package botguard
 
 import (
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/prometheus/client_golang/prometheus"
@@ -127,4 +129,62 @@ func TestMetricsAttackStartedStoreDownIsFixedForTheEpisode(t *testing.T) {
 func assertGauge(t *testing.T, want float64, g prometheus.Gauge, msg ...any) {
 	t.Helper()
 	assert.Equal(t, want, testutil.ToFloat64(g), msg...)
+}
+
+func TestFilteringGaugeFollowsProfileAndPause(t *testing.T) {
+	f, mr := tableGuard(t)
+	assertGauge(t, 1, f.m.filtering.WithLabelValues(gid))
+	setPause(t, mr, gid, f.clk.now().Add(time.Hour))
+	f.g.poll(t.Context())
+	f.second(t)
+	assertGauge(t, 0, f.m.filtering.WithLabelValues(gid), "paused")
+	mr.Del("pause:" + gid)
+	f.g.poll(t.Context())
+	f.second(t)
+	assertGauge(t, 1, f.m.filtering.WithLabelValues(gid), "the pause key deleted")
+}
+
+func TestProfileGaugeMovesWithMode(t *testing.T) {
+	f, _ := tableGuard(t)
+	assert.Equal(t, []map[string]string{{"server_id": gid, "profile": "javaOffline"}}, series(t, f.reg, "mc_router_bot_profile"))
+	assertGauge(t, 1, f.m.profile.WithLabelValues(gid, "javaOffline"))
+	f.g.ObserveMode(gid, ModeOnline)
+	f.settle()
+	f.g.poll(t.Context())
+	f.second(t)
+	assert.Equal(t, []map[string]string{{"server_id": gid, "profile": "javaOnline"}}, series(t, f.reg, "mc_router_bot_profile"),
+		"the old profile's series is gone")
+	assertGauge(t, 1, f.m.profile.WithLabelValues(gid, "javaOnline"))
+}
+
+func TestForgetDeletesProfileAndFiltering(t *testing.T) {
+	for _, nethernet := range []bool{false, true} {
+		mr := miniredis.RunT(t)
+		f := newGuardOn(t, mr, "node-a", t0, nethernet)
+		f.warm(t, gid)
+		f.warm(t, "srv-2")
+		prefix := "mc_router"
+		if nethernet {
+			prefix = "nethernet"
+		}
+		require.Len(t, series(t, f.reg, prefix+"_bot_filtering"), 2)
+		require.Len(t, series(t, f.reg, prefix+"_bot_profile"), 2)
+		f.g.Forget(gid)
+		assert.Equal(t, []map[string]string{{"server_id": "srv-2"}}, series(t, f.reg, prefix+"_bot_filtering"), "nethernet=%v", nethernet)
+		assert.Len(t, series(t, f.reg, prefix+"_bot_profile"), 1, "nethernet=%v", nethernet)
+		assert.Equal(t, "srv-2", series(t, f.reg, prefix+"_bot_profile")[0]["server_id"])
+	}
+}
+
+func TestMitigationGaugeJavaIsEitherJavaProfile(t *testing.T) {
+	f, mr := newGuard(t)
+	for _, c := range []struct {
+		offline, online bool
+		want            float64
+	}{{false, false, 0}, {true, false, 1}, {false, true, 1}, {true, true, 1}} {
+		require.NoError(t, mr.Set("settings", fmt.Sprintf(
+			`{"profiles":{"javaOffline":{"mitigation":%v},"javaOnline":{"mitigation":%v},"bedrock":{"mitigation":true}}}`, c.offline, c.online)))
+		f.g.poll(t.Context())
+		assertGauge(t, c.want, f.m.mitigationEnabled, "javaOffline %v, javaOnline %v", c.offline, c.online)
+	}
 }

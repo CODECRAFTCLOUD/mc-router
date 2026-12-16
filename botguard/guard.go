@@ -85,6 +85,7 @@ type server struct {
 	pending     bool                // saved state not read yet
 	cleared     int64               // last admin-clear stamp applied
 	downLabel   string              // store_down label of the live bot_attack_active series
+	profile     ProfileName         // profile label of the live bot_profile series
 	startedDown bool                // the current attack started while the store was down
 	retry       bool                // the restore read failed: retry it each tick until the start warm-up ends
 	shared      bool                // another node's attack:<router>:<id> is newer than the clear
@@ -465,6 +466,13 @@ func (g *Guard) setAttackGaugesLocked(id string, sv *server, down bool) {
 	sv.downLabel = label
 	g.m.attackActive.WithLabelValues(id, label).Set(b2f(sv.det.attack))
 	g.m.attackStartedStoreDown.WithLabelValues(id).Set(b2f(sv.det.attack && sv.startedDown))
+	n := g.profileLocked(id)
+	if sv.profile != "" && sv.profile != n {
+		g.m.profile.DeleteLabelValues(id, string(sv.profile))
+	}
+	sv.profile = n
+	g.m.profile.WithLabelValues(id, string(n)).Set(1)
+	g.m.filtering.WithLabelValues(id).Set(b2f(g.filteringLocked(id)))
 }
 
 // restorePending reads the saved state and the clear stamp of every server

@@ -13,6 +13,8 @@ type Metrics struct {
 
 	attackActive           *prometheus.GaugeVec     // server_id, store_down
 	attackStartedStoreDown *prometheus.GaugeVec     // server_id
+	filtering              *prometheus.GaugeVec     // server_id
+	profile                *prometheus.GaugeVec     // server_id, profile
 	attackSeconds          *prometheus.CounterVec   // server_id
 	flaggedSeconds         *prometheus.CounterVec   // server_id
 	unknownSources         *prometheus.HistogramVec // server_id
@@ -58,6 +60,11 @@ func NewMetrics(reg prometheus.Registerer, prefix string, nethernet bool) *Metri
 			[]string{"server_id", "store_down"}),
 		attackStartedStoreDown: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: prefix, Name: "bot_attack_started_store_down",
 			Help: "1 when the current attack started while the router state store was down; fixed for the episode."}, sid),
+		filtering: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: prefix, Name: "bot_filtering",
+			Help: "1 when joins to the server are challenged while it is under attack: its profile's mitigation is on and the customer has not paused it."}, sid),
+		profile: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: prefix, Name: "bot_profile",
+			Help: "1 for the detection profile the server is on (javaOffline, javaOnline or bedrock); one series per server."},
+			[]string{"server_id", "profile"}),
 		attackSeconds: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "bot_attack_seconds_total",
 			Help: "Seconds the server spent under a bot-join attack."}, sid),
 		flaggedSeconds: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "bot_flagged_seconds_total",
@@ -73,13 +80,13 @@ func NewMetrics(reg prometheus.Registerer, prefix string, nethernet bool) *Metri
 		settingsMissing: prometheus.NewCounter(prometheus.CounterOpts{Namespace: prefix, Name: "settings_missing_total",
 			Help: "Settings polls that found no settings key while the store answered."}),
 		settingsRejected: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "settings_rejected_total",
-			Help: "Settings polls that read connRateLimit or connRateLimitPerIp outside its bounds; the field took its flag value."}, []string{"field"}),
+			Help: "Settings polls that read a field outside its bounds: connRateLimit or connRateLimitPerIp took its flag value, a profile field (<profile>.<field>) its spec default."}, []string{"field"}),
 		JoinAttempts: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "join_attempts_total",
 			Help: "Join attempts by known-good or unknown source."}, join),
 		KnownGoodAdded: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "known_good_added_total",
 			Help: "Sources this server's sessions added to the known-good set."}, sid),
 	}
-	cs := []prometheus.Collector{m.attackActive, m.attackStartedStoreDown, m.attackSeconds, m.flaggedSeconds,
+	cs := []prometheus.Collector{m.attackActive, m.attackStartedStoreDown, m.filtering, m.profile, m.attackSeconds, m.flaggedSeconds,
 		m.unknownSources, m.botScore, m.mitigationEnabled, m.storeErrors, m.settingsMissing, m.settingsRejected, m.JoinAttempts, m.KnownGoodAdded}
 	if !nethernet {
 		m.BotChallenge = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "bot_challenge_total",
@@ -108,6 +115,8 @@ func (m *Metrics) forget(serverID string) {
 	l := prometheus.Labels{"server_id": serverID}
 	m.attackActive.DeletePartialMatch(l)
 	m.attackStartedStoreDown.DeletePartialMatch(l)
+	m.filtering.DeletePartialMatch(l)
+	m.profile.DeletePartialMatch(l)
 	m.attackSeconds.DeletePartialMatch(l)
 	m.flaggedSeconds.DeletePartialMatch(l)
 	m.unknownSources.DeletePartialMatch(l)
