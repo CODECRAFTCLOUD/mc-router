@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1416,4 +1417,42 @@ func TestModeWriteOutlastsTheLookupBudget(t *testing.T) {
 	f.settle()
 	v, _ := mr.Get("mode:s1")
 	assert.Equal(t, "offline", v)
+}
+
+// Re-review 2, R1 (probe P1): offline, then online, then a newer offline that
+// hits the throttle while the first offline write is still in flight. The
+// newest verdict is offline, so a poll reading the store's online keeps
+// javaOffline, whether the first write then fails or succeeds.
+func TestModeThrottledOfflineAfterOnlineRearmsTheHold(t *testing.T) {
+	for _, fails := range []bool{true, false} {
+		f, mr := onlineServer(t)
+		entered, release := make(chan struct{}), make(chan struct{})
+		var evals atomic.Int32
+		mr.Server().SetPreHook(func(p *mrserver.Peer, cmd string, _ ...string) bool {
+			if cmd != "EVAL" || evals.Add(1) != 1 {
+				return false
+			}
+			close(entered)
+			<-release
+			if fails {
+				p.WriteError("ERR write refused")
+				return true
+			}
+			return false
+		})
+		f.g.ObserveMode("s1", ModeOffline)
+		<-entered
+		f.g.ObserveMode("s1", ModeOnline)
+		f.clk.advance(time.Minute)
+		f.g.ObserveMode("s1", ModeOffline) // throttled: the first write holds the slot
+		f.g.poll(t.Context())
+		assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"), "fails=%v: polled while the first write is in flight", fails)
+		close(release)
+		f.settle()
+		f.g.poll(t.Context())
+		assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"), "fails=%v: polled after the first write ended", fails)
+		f.clk.advance(30 * time.Minute)
+		f.g.poll(t.Context())
+		assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"), "fails=%v: 30 min later", fails)
+	}
 }

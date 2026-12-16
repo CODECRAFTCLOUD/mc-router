@@ -20,7 +20,7 @@ const (
 	sharedAttackTTL    = 30 * time.Second // attack:<router>:<id>, rewritten every save while the local attack lasts
 	storeUpAfter       = 3                // answered seconds in a row before the store_down label reads up again
 	goneTTL            = 24 * time.Hour   // how long a forgotten server's tombstone is kept
-	modeWriteEvery     = time.Hour        // at most one mode:<id> write per server and verdict
+	modeWriteEvery     = time.Hour        // at most one successful mode:<id> write per server and verdict an hour
 	minuteCap          = 10_000           // minute window entries per server; above every MinuteFloor (≤ 1000)
 )
 
@@ -48,8 +48,8 @@ func (m Mode) String() string {
 type modeEntry struct {
 	val   Mode
 	wrote [3]time.Time // the last mode:<id> write per verdict, for the hourly throttle
-	// unconfirmed: a local offline verdict whose store write has not succeeded
-	// (in flight or failed); a poll that reads online leaves it as it is.
+	// unconfirmed: an offline verdict since which no write succeeded and no
+	// poll read offline; a poll that reads online leaves it as it is.
 	unconfirmed bool
 	confirmed   uint64 // Guard.modeSeq when the last offline write succeeded
 }
@@ -246,7 +246,7 @@ func (g *Guard) ObserveMode(serverID string, m Mode) {
 	g.m.ModeVerdicts.WithLabelValues(m.String()).Inc()
 	e := g.modeLocked(serverID)
 	if m == ModeOffline {
-		e.val = ModeOffline
+		e.val, e.unconfirmed = ModeOffline, true // throttled or not: the newest verdict is offline
 	} else {
 		e.unconfirmed = false // memory stays as it is: online reaches it only from a poll
 	}
@@ -255,9 +255,6 @@ func (g *Guard) ObserveMode(serverID string, m Mode) {
 		return
 	}
 	e.wrote[m] = now
-	if m == ModeOffline {
-		e.unconfirmed = true
-	}
 	g.st.writes.Add(1)
 	go func() {
 		defer g.st.writes.Done()
@@ -831,8 +828,9 @@ func (g *Guard) poll(ctx context.Context) error {
 // in one MGET. A store error keeps the modes in memory and drops every pause:
 // a pause that cannot be read leaves the server protected. A missing or other
 // mode value is unknown, and the write throttle starts over. An online value
-// never undoes a local offline verdict the store has not confirmed, nor one
-// confirmed after this read began.
+// never undoes a local offline verdict the store has not confirmed, unless a
+// later local online verdict ended that hold, nor one confirmed after this
+// read began.
 func (g *Guard) readProfiles(ctx context.Context) {
 	g.mu.Lock()
 	seq := g.modeSeq
