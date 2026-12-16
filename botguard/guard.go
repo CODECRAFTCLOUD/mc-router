@@ -48,8 +48,9 @@ func (m Mode) String() string {
 type modeEntry struct {
 	val   Mode
 	wrote [3]time.Time // the last mode:<id> write per verdict, for the hourly throttle
-	// unconfirmed: an offline verdict since which no write succeeded and no
-	// poll read offline; a poll that reads online leaves it as it is.
+	// unconfirmed: an offline verdict since which no write succeeded, no poll
+	// read offline and no online verdict arrived; a poll that reads online
+	// leaves it as it is, a later local online verdict ends it.
 	unconfirmed bool
 	confirmed   uint64 // Guard.modeSeq when the last offline write succeeded
 }
