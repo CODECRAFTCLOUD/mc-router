@@ -799,8 +799,15 @@ func (g *Guard) Reload(ctx context.Context) error {
 		g.mu.Unlock()
 	}
 	g.restorePending(ctx, g.cfg.Now())
-	return g.save(ctx)
+	if err := g.save(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrRestoredButNotSaved, err)
+	}
+	return nil
 }
+
+// ErrRestoredButNotSaved marks a Reload error from its closing save: the state
+// was restored, only the save after it failed.
+var ErrRestoredButNotSaved = errors.New("the state was restored; the save after it failed")
 
 // otherStart reads an attack:<router>:<id> value, "<since>:<node>", and returns
 // the start when another node wrote it; 0 for its own node's value (it must

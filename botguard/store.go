@@ -45,6 +45,8 @@ type Store struct {
 	rjPeak  int                    // len(rj) since it was last rebuilt; Go maps never shrink
 	sweptAt time.Time
 	writes  sync.WaitGroup // asynchronous writes in flight
+	// parseLogged is when an unreadable atkseen record was last logged, per key.
+	parseLogged map[string]time.Time
 
 	answered, failed atomic.Int64 // calls since the guard's last tick
 	loggedAt         atomic.Int64 // unix nanos of the last error log line
@@ -63,7 +65,8 @@ func NewStore(c *redis.Client) (*Store, error) {
 	if !c.Options().ContextTimeoutEnabled {
 		return nil, errors.New("botguard: the redis client must set ContextTimeoutEnabled")
 	}
-	return &Store{c: c, timeout: storeTimeout, kg: map[string]time.Time{}, rj: map[string]rejoinState{}}, nil
+	return &Store{c: c, timeout: storeTimeout, kg: map[string]time.Time{}, rj: map[string]rejoinState{},
+		parseLogged: map[string]time.Time{}}, nil
 }
 
 // SetTimeoutForTest replaces the 20 ms per-call budget. Test-only: under a
@@ -183,18 +186,44 @@ func (s *Store) attackSeen(ctx context.Context, keys []string) (latest int64, er
 	if err = s.done(attackSeenRead, err); err != nil {
 		return 0, err
 	}
-	for _, v := range vs {
+	for i, v := range vs {
 		if v == nil {
 			continue
 		}
 		raw, _ := v.(string)
 		ms, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil {
+			s.unreadableRecord(keys[i], raw)
 			return 0, fmt.Errorf("an unreadable attack record %q: %w", raw, err)
 		}
 		latest = max(latest, ms)
 	}
 	return latest, nil
+}
+
+// unreadableRecord counts an atkseen value that is not unix ms, on its own op
+// (a bad value is not a store outage, so it skips done and the store-down
+// judgement), and logs it at most once per key per save interval.
+func (s *Store) unreadableRecord(key, raw string) {
+	if s.m != nil {
+		s.m.storeErrors.WithLabelValues("attack_seen_parse").Inc()
+	}
+	now := time.Now()
+	s.mu.Lock()
+	for k, at := range s.parseLogged {
+		if now.Sub(at) >= saveEvery {
+			delete(s.parseLogged, k)
+		}
+	}
+	_, recent := s.parseLogged[key]
+	if !recent {
+		s.parseLogged[key] = now
+	}
+	s.mu.Unlock()
+	if !recent {
+		logrus.WithFields(logrus.Fields{"key": key, "value": raw}).
+			Warn("botguard: an unreadable attack record; no known-good mint for this server until it expires or is rewritten")
+	}
 }
 
 // XUIDJoin counts one verified join of xuid on serverID in now's minute

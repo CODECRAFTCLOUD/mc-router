@@ -16,6 +16,8 @@ import (
 	mrserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1688,4 +1690,78 @@ func TestGuardSaveNowNamesTheFailedWrites(t *testing.T) {
 	for _, w := range []string{"the state write", "the shared attack write", "the attack record write"} {
 		assert.ErrorContains(t, err, w)
 	}
+}
+
+// Re-review 2, R2-2: an unreadable record skips the mint.
+func TestAttackDuringUnreadableRecordSkipsTheMint(t *testing.T) {
+	f, mr := newGuard(t)
+	require.NoError(t, mr.Set("atkseen:nethernet:"+gid, "garbage"))
+	assert.True(t, f.g.AttackDuring(t.Context(), gid, t0), "unparseable fails closed")
+}
+
+// Re-review 2, R2-3: the newer of the two routers' records decides, in either order.
+func TestAttackDuringTakesTheNewerRecord(t *testing.T) {
+	for _, newer := range []string{"mc-router", "nethernet"} {
+		f, mr := newGuard(t)
+		older := map[string]string{"mc-router": "nethernet", "nethernet": "mc-router"}[newer]
+		require.NoError(t, mr.Set("atkseen:"+newer+":"+gid, msValue(t0)))
+		require.NoError(t, mr.Set("atkseen:"+older+":"+gid, msValue(t0.Add(-time.Second))))
+		assert.True(t, f.g.AttackDuring(t.Context(), gid, t0), "newer on %s", newer)
+	}
+}
+
+// Re-review 2, R2-4: an unreadable record is counted on its own op, which does
+// not feed the store-down judgement, and logged once per server per save interval.
+func TestAttackDuringUnreadableRecordIsCountedAndLoggedOncePerInterval(t *testing.T) {
+	hook := logrustest.NewGlobal()
+	t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+	f, mr := newGuard(t)
+	require.NoError(t, mr.Set("atkseen:mc-router:"+gid, "garbage"))
+	require.NoError(t, mr.Set("atkseen:mc-router:srv-2", "garbage"))
+	logged := func() (n int) {
+		for _, e := range hook.AllEntries() {
+			if strings.Contains(e.Message, "unreadable attack record") {
+				n++
+			}
+		}
+		return n
+	}
+	for range 3 {
+		f.g.AttackDuring(t.Context(), gid, t0)
+	}
+	f.g.AttackDuring(t.Context(), "srv-2", t0)
+	assert.Equal(t, 4.0, testutil.ToFloat64(f.m.storeErrors.WithLabelValues("attack_seen_parse")))
+	assert.Equal(t, 2, logged(), "once per record")
+	_, failed := f.g.st.callsSoFar()
+	assert.Zero(t, failed, "a bad value is not a store outage")
+
+	f.g.st.parseLogged["atkseen:mc-router:"+gid] = time.Now().Add(-saveEvery)
+	f.g.AttackDuring(t.Context(), gid, t0)
+	assert.Equal(t, 3, logged(), "again after the save interval")
+}
+
+// Re-review 2, R2-5: a Reload whose restore was done but whose closing save
+// failed says so, so the handover warning does not claim nothing was restored.
+func TestGuardReloadTellsAFailedClosingSaveFromAFailedRestore(t *testing.T) {
+	a, mr := newGuard(t)
+	a.warm(t, gid)
+	a.g.ForceAttackForTest(gid)
+	require.NoError(t, a.g.SaveNow(t.Context()))
+
+	b := newGuardOn(t, mr, "node-a", a.clk.now().Add(time.Second), false)
+	b.g.Track(gid)
+	mr.Server().SetPreHook(func(p *mrserver.Peer, cmd string, _ ...string) bool {
+		if cmd == "SET" {
+			p.WriteError("ERR write refused")
+			return true
+		}
+		return false
+	})
+	err := b.g.Reload(t.Context())
+	require.ErrorIs(t, err, ErrRestoredButNotSaved)
+	assert.True(t, b.g.UnderAttack(gid), "the state was restored")
+
+	mr.Server().SetPreHook(nil)
+	mr.SetError("store down")
+	assert.NotErrorIs(t, b.g.Reload(t.Context()), ErrRestoredButNotSaved)
 }
