@@ -882,3 +882,163 @@ func TestMissingKeyRatesTakeTheFlagsStoreErrorKeepsThem(t *testing.T) {
 	assert.Equal(t, want, f.g.Settings(), "key deleted: the flag rates, the rest kept")
 	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.settingsMissing))
 }
+
+// useSettings replaces the guard's settings, as a poll of that key would.
+func (f *guardFixture) useSettings(s Settings) {
+	f.g.mu.Lock()
+	f.g.settings = s
+	f.g.mu.Unlock()
+}
+
+// settle waits for the guard's asynchronous store writes.
+func (f *guardFixture) settle() { f.g.st.writes.Wait() }
+
+func setPause(t *testing.T, mr *miniredis.Miniredis, id string, until time.Time) {
+	require.NoError(t, mr.Set("pause:"+id, fmt.Sprintf(`{"until":%d,"by":"user-1"}`, until.UnixMilli())))
+}
+
+func TestModeOfflineIsSticky(t *testing.T) {
+	f, mr := newGuard(t)
+	f.g.Track("s1")
+	require.NoError(t, mr.Set("mode:s1", "offline"))
+	mr.SetTTL("mode:s1", 72*time.Hour)
+	f.g.ObserveMode("s1", ModeOnline)
+	f.settle()
+	v, _ := mr.Get("mode:s1")
+	assert.Equal(t, "offline", v, "online never overwrites a live offline")
+	assert.LessOrEqual(t, mr.TTL("mode:s1"), 72*time.Hour, "and does not refresh its TTL")
+	assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"))
+}
+
+func TestModeOfflineOverwritesOnline(t *testing.T) {
+	f, mr := newGuard(t)
+	f.g.Track("s1")
+	require.NoError(t, mr.Set("mode:s1", "online"))
+	f.g.ObserveMode("s1", ModeOffline)
+	f.settle()
+	v, _ := mr.Get("mode:s1")
+	assert.Equal(t, "offline", v)
+	assert.Equal(t, 7*24*time.Hour, mr.TTL("mode:s1"))
+}
+
+func TestModeWriteThrottledPerVerdict(t *testing.T) {
+	f, mr := newGuard(t)
+	f.g.Track("s1")
+	f.g.ObserveMode("s1", ModeOffline)
+	f.settle()
+	require.True(t, mr.Exists("mode:s1"), "the first verdict writes")
+	mr.Del("mode:s1")
+	f.clk.advance(10 * time.Minute)
+	f.g.ObserveMode("s1", ModeOffline)
+	f.settle()
+	assert.False(t, mr.Exists("mode:s1"), "a second verdict within the hour writes nothing")
+	f.clk.advance(51 * time.Minute)
+	f.g.ObserveMode("s1", ModeOffline)
+	f.settle()
+	assert.True(t, mr.Exists("mode:s1"), "61 minutes after the first it writes again")
+}
+
+func TestModeMissingMeansJavaOffline(t *testing.T) {
+	f, mr := newGuard(t)
+	f.g.Track("s1")
+	f.g.poll(t.Context())
+	assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"))
+	require.NoError(t, mr.Set("mode:s1", "online"))
+	f.g.poll(t.Context())
+	assert.Equal(t, JavaOnline, f.g.ProfileOf("s1"))
+}
+
+func TestOnlineVerdictWaitsForPoll(t *testing.T) {
+	f, _ := newGuard(t)
+	f.g.Track("s1")
+	f.g.ObserveMode("s1", ModeOnline)
+	assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"), "a local online verdict does not reach memory")
+	f.settle()
+	f.g.poll(t.Context())
+	assert.Equal(t, JavaOnline, f.g.ProfileOf("s1"), "the poll brings it")
+	f.g.ObserveMode("s1", ModeOffline)
+	assert.Equal(t, JavaOffline, f.g.ProfileOf("s1"), "an offline verdict applies at once")
+}
+
+func TestModeStoreDownKeepsMemory(t *testing.T) {
+	f, mr := newGuard(t)
+	f.g.Track("s1")
+	require.NoError(t, mr.Set("mode:s1", "online"))
+	f.g.poll(t.Context())
+	require.Equal(t, JavaOnline, f.g.ProfileOf("s1"))
+	mr.SetError("LOADING")
+	f.g.poll(t.Context())
+	assert.Equal(t, JavaOnline, f.g.ProfileOf("s1"))
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.m.storeErrors.WithLabelValues("profile_read")))
+}
+
+func TestNetherNetProfileIsAlwaysBedrock(t *testing.T) {
+	mr := miniredis.RunT(t)
+	f := newGuardOn(t, mr, "node-a", t0, true)
+	f.g.Track("s1")
+	require.NoError(t, mr.Set("mode:s1", "online"))
+	f.g.poll(t.Context())
+	assert.Equal(t, Bedrock, f.g.ProfileOf("s1"))
+}
+
+func TestPauseOnlyAffectsJavaOffline(t *testing.T) {
+	f, mr := newGuard(t)
+	s := tableSettings
+	s.JavaOnline.Mitigation = true
+	f.useSettings(s)
+	f.g.Track("s1")
+	setPause(t, mr, "s1", f.clk.now().Add(time.Hour))
+	require.NoError(t, mr.Set("mode:s1", "offline"))
+	f.g.poll(t.Context())
+	assert.False(t, f.g.Filtering("s1"), "paused javaOffline")
+	require.NoError(t, mr.Set("mode:s1", "online"))
+	f.g.poll(t.Context())
+	assert.True(t, f.g.Filtering("s1"), "a pause never touches javaOnline")
+}
+
+// Review Focus 5: a pause that cannot be read as one leaves the server protected.
+func TestPauseExpiredOrGarbledMeansProtected(t *testing.T) {
+	f, mr := newGuard(t)
+	f.useSettings(tableSettings)
+	f.g.Track("s1")
+	setPause(t, mr, "s1", f.clk.now().Add(-time.Second))
+	f.g.poll(t.Context())
+	assert.True(t, f.g.Filtering("s1"), "until in the past")
+	require.NoError(t, mr.Set("pause:s1", "not-json"))
+	f.g.poll(t.Context())
+	assert.True(t, f.g.Filtering("s1"), "not JSON")
+}
+
+func TestPauseUnreadableStoreMeansProtected(t *testing.T) {
+	f, mr := newGuard(t)
+	f.useSettings(tableSettings)
+	f.g.Track("s1")
+	mr.SetError("LOADING")
+	f.g.poll(t.Context())
+	assert.True(t, f.g.Filtering("s1"), "the store down from the start")
+
+	mr.SetError("")
+	setPause(t, mr, "s1", f.clk.now().Add(time.Hour))
+	f.g.poll(t.Context())
+	require.False(t, f.g.Filtering("s1"))
+	mr.SetError("LOADING")
+	f.g.poll(t.Context())
+	assert.True(t, f.g.Filtering("s1"), "a store error reads as not paused")
+}
+
+func TestModeVerdictsRegisteredOnJavaOnly(t *testing.T) {
+	mr := miniredis.RunT(t)
+	j := newGuardOn(t, mr, "node-a", t0, false)
+	n := newGuardOn(t, mr, "node-a", t0, true)
+	require.NotNil(t, j.m.ModeVerdicts)
+	assert.Nil(t, n.m.ModeVerdicts, "the NetherNet router never learns a mode")
+	j.g.ObserveMode("s1", ModeOffline)
+	j.g.ObserveMode("s1", ModeOnline)
+	j.g.ObserveMode("s1", ModeOnline)
+	j.settle()
+	assert.Equal(t, 1.0, testutil.ToFloat64(j.m.ModeVerdicts.WithLabelValues("offline")))
+	assert.Equal(t, 2.0, testutil.ToFloat64(j.m.ModeVerdicts.WithLabelValues("online")))
+	assert.NotEmpty(t, series(t, j.reg, "mc_router_mode_verdicts_total"))
+	n.g.ObserveMode("s1", ModeOffline) // a no-op, not a panic
+	assert.Empty(t, series(t, n.reg, "nethernet_mode_verdicts_total"))
+}

@@ -20,7 +20,34 @@ const (
 	sharedAttackTTL    = 30 * time.Second // attack:<router>:<id>, rewritten every save while the local attack lasts
 	storeUpAfter       = 3                // answered seconds in a row before the store_down label reads up again
 	goneTTL            = 24 * time.Hour   // how long a forgotten server's tombstone is kept
+	modeWriteEvery     = time.Hour        // at most one mode:<id> write per server and verdict
 )
+
+// Mode is a Java server's login mode, as the Java router learns it from a
+// backend's first login packet.
+type Mode uint8
+
+const (
+	ModeUnknown Mode = iota
+	ModeOffline
+	ModeOnline
+)
+
+// String is the mode's store value and verdict label.
+func (m Mode) String() string {
+	switch m {
+	case ModeOffline:
+		return "offline"
+	case ModeOnline:
+		return "online"
+	}
+	return "none"
+}
+
+type modeEntry struct {
+	val   Mode
+	wrote [3]time.Time // the last mode:<id> write per verdict, for the hourly throttle
+}
 
 type Config struct {
 	Router   string   // "mc-router" | "nethernet"; part of the state key
@@ -69,12 +96,16 @@ type Guard struct {
 	st  *Store
 	m   *Metrics
 
-	mu       sync.Mutex
-	servers  map[string]*server
-	gone     map[string]time.Time     // forgotten ids, with when; Attempt ignores them until Track or goneTTL
-	routed   map[string]*routedServer // ids with a route (Track until Forget)
-	settings Settings
-	down     bool // the store is down: the last second with calls had failures and no answer
+	mu      sync.Mutex
+	servers map[string]*server
+	gone    map[string]time.Time     // forgotten ids, with when; Attempt ignores them until Track or goneTTL
+	routed  map[string]*routedServer // ids with a route (Track until Forget)
+	// modes and pauseUntil (unix ms) are the Java router's per-server mode and
+	// customer pause; the NetherNet router leaves them empty.
+	modes      map[string]*modeEntry
+	pauseUntil map[string]int64
+	settings   Settings
+	down       bool // the store is down: the last second with calls had failures and no answer
 	// labelDown is the store_down label: down at once with down, up again only
 	// after storeUpAfter answered seconds in a row (upRun), so a partial
 	// outage does not flip it every second (readiness review m7).
@@ -101,7 +132,8 @@ func New(cfg Config, st *Store, m *Metrics) *Guard {
 	}
 	st.m = m
 	g := &Guard{cfg: cfg, st: st, m: m, servers: map[string]*server{}, gone: map[string]time.Time{},
-		routed: map[string]*routedServer{}, settings: cfg.Defaults, loaded: make(chan struct{})}
+		routed: map[string]*routedServer{}, modes: map[string]*modeEntry{}, pauseUntil: map[string]int64{},
+		settings: cfg.Defaults, loaded: make(chan struct{})}
 	g.setMitigationGauge(cfg.Defaults)
 	return g
 }
@@ -156,6 +188,83 @@ func (g *Guard) Attempt(serverID, source string, known bool) {
 	if !known {
 		sv.cur[source] = struct{}{}
 	}
+}
+
+// ObserveMode takes a mode verdict from a backend's first login packet. Java
+// router only: a no-op on the NetherNet router, and for ModeUnknown, whose
+// "none" the router counts itself. An offline verdict sets the server's mode
+// in memory at once; an online one reaches memory only from the store, on the
+// next poll, so a router start never weakens a server before it has read the
+// store. The store write runs in the background, at most once an hour per
+// server and verdict; it never blocks.
+func (g *Guard) ObserveMode(serverID string, m Mode) {
+	if g.m.nethernet || m == ModeUnknown {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, gone := g.gone[serverID]; gone {
+		return
+	}
+	g.m.ModeVerdicts.WithLabelValues(m.String()).Inc()
+	e := g.modeLocked(serverID)
+	if m == ModeOffline {
+		e.val = ModeOffline
+	}
+	now := g.cfg.Now()
+	if !e.wrote[m].IsZero() && now.Sub(e.wrote[m]) < modeWriteEvery {
+		return
+	}
+	e.wrote[m] = now
+	g.st.writes.Add(1)
+	go func() {
+		defer g.st.writes.Done()
+		_ = g.st.writeMode(context.Background(), serverID, m)
+	}()
+}
+
+func (g *Guard) modeLocked(id string) *modeEntry {
+	e := g.modes[id]
+	if e == nil {
+		e = &modeEntry{}
+		g.modes[id] = e
+	}
+	return e
+}
+
+// ProfileOf is the profile the server is detected and filtered with: bedrock on
+// the NetherNet router; on the Java router javaOnline when the server's mode is
+// online, else javaOffline (offline, not known yet, or the store down with
+// nothing in memory).
+func (g *Guard) ProfileOf(serverID string) ProfileName {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.profileLocked(serverID)
+}
+
+func (g *Guard) profileLocked(id string) ProfileName {
+	if g.m.nethernet {
+		return Bedrock
+	}
+	if e := g.modes[id]; e != nil && e.val == ModeOnline {
+		return JavaOnline
+	}
+	return JavaOffline
+}
+
+// Filtering reports whether the server's joins are challenged while it is under
+// attack: its profile's mitigation, unless the profile is javaOffline and the
+// customer paused protection. A pause never touches another profile.
+func (g *Guard) Filtering(serverID string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.filteringLocked(serverID)
+}
+
+func (g *Guard) filteringLocked(id string) bool {
+	n := g.profileLocked(id)
+	paused := n == JavaOffline && g.pauseUntil[id] > g.cfg.Now().UnixMilli()
+	return g.settings.Profile(n).Mitigation && !paused
 }
 
 // Track tells the guard a route for serverID exists, undoing an earlier
@@ -221,6 +330,8 @@ func (g *Guard) Forget(serverID string) {
 	defer g.mu.Unlock()
 	delete(g.servers, serverID)
 	delete(g.routed, serverID)
+	delete(g.modes, serverID)
+	delete(g.pauseUntil, serverID)
 	g.gone[serverID] = g.cfg.Now()
 	g.m.forget(serverID)
 }
@@ -610,6 +721,9 @@ func (g *Guard) poll(ctx context.Context) error {
 	if changed {
 		g.notifySettings()
 	}
+	if !g.m.nethernet {
+		g.readProfiles(ctx)
+	}
 	if len(ids) == 0 {
 		return readErr
 	}
@@ -638,6 +752,76 @@ func (g *Guard) routerProfile() ProfileName {
 		return Bedrock
 	}
 	return JavaOffline
+}
+
+// readProfiles reads mode:<id> and pause:<id> of every server routed or seen,
+// in one MGET. A store error keeps the modes in memory and drops every pause:
+// a pause that cannot be read leaves the server protected. A missing or other
+// mode value is unknown, and the write throttle starts over.
+func (g *Guard) readProfiles(ctx context.Context) {
+	g.mu.Lock()
+	ids := make([]string, 0, len(g.routed)+len(g.servers))
+	for id := range g.routed {
+		ids = append(ids, id)
+	}
+	for id := range g.servers {
+		if g.routed[id] == nil {
+			ids = append(ids, id)
+		}
+	}
+	g.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	keys := make([]string, 0, 2*len(ids))
+	for _, id := range ids {
+		keys = append(keys, "mode:"+id)
+	}
+	for _, id := range ids {
+		keys = append(keys, "pause:"+id)
+	}
+	vs, err := g.st.mget(ctx, "profile_read", keys)
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err != nil {
+		clear(g.pauseUntil)
+		return
+	}
+	for i, id := range ids {
+		if g.routed[id] == nil && g.servers[id] == nil {
+			continue // forgotten during the read
+		}
+		switch vs[i] {
+		case "offline":
+			g.modeLocked(id).val = ModeOffline
+		case "online":
+			g.modeLocked(id).val = ModeOnline
+		default:
+			delete(g.modes, id)
+		}
+		if until := parsePause(vs[len(ids)+i]); until > 0 {
+			g.pauseUntil[id] = until
+		} else {
+			delete(g.pauseUntil, id)
+		}
+	}
+}
+
+// parsePause reads a pause:<id> value, {"until":<unix ms>,"by":"<userId>"}, and
+// returns until; 0 for a missing or unreadable value.
+func parsePause(v any) int64 {
+	raw, ok := v.(string)
+	if !ok {
+		return 0
+	}
+	var p struct {
+		Until int64 `json:"until"`
+	}
+	if json.Unmarshal([]byte(raw), &p) != nil {
+		return 0
+	}
+	return p.Until
 }
 
 func (g *Guard) setMitigationGauge(s Settings) {

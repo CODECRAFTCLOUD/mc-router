@@ -29,6 +29,12 @@ type Metrics struct {
 	JoinAttempts   *prometheus.CounterVec
 	KnownGoodAdded *prometheus.CounterVec // server_id
 
+	// ModeVerdicts is verdict ("offline"|"online"|"none"): the Java router's
+	// mode verdicts from a backend's first login packet. Guard.ObserveMode counts
+	// offline and online; the router counts none itself. mc-router only, nil on
+	// the NetherNet router.
+	ModeVerdicts *prometheus.CounterVec
+
 	// BotChallenge is server_id and result ("kicked"|"passed"|"store_error"):
 	// mc-router only, nil on the NetherNet router (readiness review S1).
 	BotChallenge *prometheus.CounterVec
@@ -79,7 +85,10 @@ func NewMetrics(reg prometheus.Registerer, prefix string, nethernet bool) *Metri
 		m.BotChallenge = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "bot_challenge_total",
 			Help: "Java join attempts challenged while the server was under attack, by result: kicked, passed (waited, or within the source's pass) or store_error (let through on a store error)."},
 			[]string{"server_id", "result"})
-		cs = append(cs, m.BotChallenge)
+		m.ModeVerdicts = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: prefix, Name: "mode_verdicts_total",
+			Help: "Mode verdicts read from a backend's first login packet: offline, online, or none when it told neither."},
+			[]string{"verdict"})
+		cs = append(cs, m.BotChallenge, m.ModeVerdicts)
 	}
 	if nethernet {
 		m.VerifyKeysLoaded = prometheus.NewGauge(prometheus.GaugeOpts{Namespace: prefix, Name: "verify_keys_loaded",

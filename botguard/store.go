@@ -22,6 +22,7 @@ const (
 	rejoinWindow      = 10 * time.Minute
 	rejoinPass        = 10 * time.Minute
 	stateTTL          = 24 * time.Hour
+	modeTTL           = 7 * 24 * time.Hour
 	errorLogEvery     = time.Minute
 	cacheSweepEvery   = time.Minute
 )
@@ -205,4 +206,18 @@ func (s *Store) get(ctx context.Context, op, key string) (b []byte, found bool, 
 		return nil, false, nil
 	}
 	return b, err == nil, err
+}
+
+// stickyMode writes mode:<id> unless it would put online over a live offline,
+// which it leaves as it is, TTL included.
+const stickyMode = `local v = redis.call('GET', KEYS[1])
+if ARGV[1] == 'online' and v == 'offline' then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+return 1`
+
+// writeMode records a mode verdict at mode:<id> for 7 days (EVAL of stickyMode).
+func (s *Store) writeMode(ctx context.Context, serverID string, m Mode) error {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	return s.done("mode_write", s.c.Eval(ctx, stickyMode, []string{"mode:" + serverID}, m.String(), int(modeTTL.Seconds())).Err())
 }
