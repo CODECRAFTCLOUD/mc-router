@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
+	"time"
 
 	"github.com/itzg/mc-router/botguard"
 	"github.com/sirupsen/logrus"
@@ -40,6 +41,12 @@ func (j *join) lobbyFor(b Backend) bool {
 	return j.s.o.Lobby != nil && b.ServerID != "" && b.WaitingLobby != ""
 }
 
+// markerExemptWindow bounds the detector exemption a waiting marker gives:
+// one join per player and server per window on this replica, the release
+// transfer. A marker lives as long as its lobby session, so without the bound
+// one account holding one could hide a stream of joins from the detector.
+const markerExemptWindow = time.Minute
+
 // markerHeld reports whether the verified player holds a waiting marker for
 // b's server (spec N-1). Read only while the Bedrock waiting lobby is on for
 // the server; a failed verify or a store error is "not held".
@@ -57,6 +64,18 @@ func (j *join) markerHeld(ctx context.Context, offer []byte, b Backend) bool {
 	}
 	held, err := h.Store.WaitingMarker(ctx, b.ServerID, botguard.BedrockPlayerKey(who.XUID))
 	return err == nil && held
+}
+
+// uncounted reports whether a join whose player holds a marker is the one
+// detector-exempt join of this player and server in markerExemptWindow. Only
+// the detector's count is bounded: the failure-memory exemption is the
+// marker's alone.
+func (j *join) uncounted(held bool, b Backend) bool {
+	if !held {
+		return false
+	}
+	_, first := j.s.markerExempts.reserve(b.ServerID+":"+j.who.XUID, j.s.now())
+	return first
 }
 
 // toLobby routes the join to the waiting lobby when every lobby condition

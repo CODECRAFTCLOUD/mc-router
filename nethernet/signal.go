@@ -138,8 +138,11 @@ type SignalServer struct {
 	legacy  *connRateLimiter                                     // every legacy listener
 	wakes   *wakeLimiter
 	backoff wakeBackoffCache
-	hc      *http.Client
-	now     func() time.Time // for the rate limits; tests freeze it
+	// markerExempts allows one detector-exempt join per player and server per
+	// markerExemptWindow (markerHeld).
+	markerExempts *wakeLimiter
+	hc            *http.Client
+	now           func() time.Time // for the rate limits; tests freeze it
 	// answerRetry is the wait before the offer is forwarded again when the
 	// answer has no candidate at the pod address; tests shorten it.
 	answerRetry time.Duration
@@ -229,7 +232,7 @@ func (s *SignalServer) rememberedCard(serverID string) cardVersion {
 
 func NewSignalServer(o SignalOptions) *SignalServer {
 	s := &SignalServer{o: o, limiter: newConnRateLimiter(o.GlobalRate, o.PerIPRate), legacy: newConnRateLimiter(o.LegacyRate, 0),
-		wakes: newWakeLimiter(o.WakesPerPlayer, o.WakeWindow), backoff: wakeBackoffCache{ttl: o.WakeBackoff, byPort: map[int]cachedWake{}}, now: time.Now, answerRetry: time.Second}
+		wakes: newWakeLimiter(o.WakesPerPlayer, o.WakeWindow), markerExempts: newWakeLimiter(1, markerExemptWindow), backoff: wakeBackoffCache{ttl: o.WakeBackoff, byPort: map[int]cachedWake{}}, now: time.Now, answerRetry: time.Second}
 	s.getCert = o.GetCertificate
 	if s.getCert == nil && o.TLSCert != nil {
 		s.getCert = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return o.TLSCert, nil }
@@ -497,7 +500,7 @@ func (j *join) serve(ctx context.Context) {
 	// fails a condition goes on down the table as today.
 	lobbyName := b.LobbyHost != "" && normalizeHost(req.Host) == b.LobbyHost
 	held := j.markerHeld(ctx, body, b)
-	checked, ok := j.botAttempt(ctx, body, b, held)
+	checked, ok := j.botAttempt(ctx, body, b, j.uncounted(held, b))
 	if !ok {
 		return
 	}
@@ -595,7 +598,9 @@ const holdTimeout = "timeout"
 // wake verifies the player, wakes the server through the API and holds the
 // join until the server is ready, all within WakeHold of the accept. When it
 // returns false it has answered the client itself, except on holdTimeout,
-// which it counts and leaves to the caller (the waiting lobby, else 503).
+// which it counts and leaves to the caller (the waiting lobby, else 503). A
+// hold that runs out before the API's answer (the "timeout" outcome label
+// too) is answered here and returns "", so the caller never answers twice.
 func (j *join) wake(ctx context.Context, req *http.Request, offer []byte, b Backend) (Backend, string, bool) {
 	s := j.s
 	hold, cancel := context.WithDeadline(ctx, j.start.Add(s.o.WakeHold))
@@ -607,7 +612,7 @@ func (j *join) wake(ctx context.Context, req *http.Request, offer []byte, b Back
 			result = "forbidden"
 		}
 		j.reply(status, nil, nil, result)
-		return Backend{}, outcome, false
+		return Backend{}, "", false // answered: never holdTimeout, whatever the outcome label
 	}
 	if b.LegacyPort <= 0 { // the wake API is keyed by the pool port
 		return refuse(http.StatusServiceUnavailable, "no_legacy_port")

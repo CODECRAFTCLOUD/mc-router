@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -395,4 +397,42 @@ func TestBedrockReleaseToHostnameAfterLobbyNameArrival(t *testing.T) {
 	rs := f.lobbySession(2)
 	require.NotNil(t, rs)
 	assert.True(t, rs.s.Exempt, "the marker from the first route is still held")
+}
+
+// A hold that ends while the wake API call is still out is today's 503,
+// answered once by wake; it is not the hold's end after a woken or booting
+// answer, so it never reaches the lobby or a second reply.
+func TestBedrockWakeTimeoutDuringTheAPICallAnswersOnce(t *testing.T) {
+	f := newLobbyFixture(t, false)
+	f.opts.WakeHold = 300 * time.Millisecond
+	f.publishLobby(false, "on")
+	f.waker.hang = true
+	addr := f.serve(t, 19132)
+	c, err := net.Dial("tcp4", addr)
+	require.NoError(t, err)
+	defer c.Close()
+	req, err := http.NewRequest(http.MethodPost, "http://"+sigHost+sigPostURI, strings.NewReader(f.validOffer(t)))
+	require.NoError(t, err)
+	require.NoError(t, req.Write(c))
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	raw, _ := io.ReadAll(c) // the server closes after its answer
+	assert.Equal(t, 1, strings.Count(string(raw), "HTTP/1.1 "), "one response: %q", raw)
+	assert.True(t, strings.HasPrefix(string(raw), "HTTP/1.1 503"))
+	assert.Equal(t, int32(0), f.geyser.posts.Load())
+	assert.Equal(t, 1.0, testutil.ToFloat64(f.metrics.SignalingRequests.WithLabelValues("http", "unavailable")))
+	assert.Equal(t, 1, testutil.CollectAndCount(f.metrics.SignalingRequests))
+}
+
+// The marker exempts one join of a player per minute from the detector, so a
+// marker held by one account cannot hide a stream of joins.
+func TestBedrockMarkerExemptsOneJoinPerMinute(t *testing.T) {
+	f := newLobbyFixture(t, false)
+	f.mr.Set(lwmKey, "1")
+	addr := f.serve(t, 19132, frozen)
+	for range 3 {
+		resp, _ := sigDo(t, addr, sigReq{body: f.validOffer(t)})
+		require.NotNil(t, resp)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	}
+	assert.Equal(t, 2.0, f.attempts("unknown", "host"), "the first join is exempt, the next two are counted")
 }

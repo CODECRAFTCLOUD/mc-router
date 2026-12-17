@@ -104,16 +104,17 @@ func (b *BotJoin) mint(s Session, bound bool, created time.Time) {
 // botAttempt counts one POST /v1/join for a routed server and, under attack while
 // the bedrock profile filters, checks it. It answers the client itself and
 // returns false when the join is refused; checked is true when Verify already
-// ran (no shadow check is then needed). A join whose player holds a waiting
-// marker (held) is not counted (spec N-1) but is checked as any other.
-func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend, held bool) (checked, ok bool) {
+// ran (no shadow check is then needed). An uncounted join (its player holds a
+// waiting marker, spec N-1; at most one a minute) is not counted but is
+// checked as any other.
+func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend, uncounted bool) (checked, ok bool) {
 	bot, s := j.s.o.Bot, j.s
 	id := b.ServerID
 	if bot == nil || id == "" {
 		return false, true
 	}
 	switch {
-	case held: // not counted: a crowd released from the waiting lobby is not a join burst
+	case uncounted: // a crowd released from the waiting lobby is not a join burst
 	case j.localPort != s.o.SignalPort:
 		// Ruling 5: every legacy join comes from the relay's address, so it is
 		// counted for the legacy-rate alert but never fed to the detector.
