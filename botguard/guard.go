@@ -165,6 +165,13 @@ func New(cfg Config, st *Store, m *Metrics) *Guard {
 // a store outage must not hold a start (or a handover) back; the defaults apply.
 func (g *Guard) SettingsLoaded() <-chan struct{} { return g.loaded }
 
+// Lobby returns the lobby switches and limits from the last settings read.
+func (g *Guard) Lobby() LobbySettings {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.settings.Lobby
+}
+
 // Run ticks the detector every second, saves its state every 10 s and polls
 // settings and admin clears every 30 s, until ctx is done.
 func (g *Guard) Run(ctx context.Context) {

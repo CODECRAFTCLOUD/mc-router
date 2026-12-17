@@ -29,6 +29,8 @@ type Settings struct {
 	// mc-router applies them.
 	ConnRateLimit      int
 	ConnRateLimitPerIP int
+	// Lobby is the lobby switches and limits; the zero value is every lobby off.
+	Lobby LobbySettings
 }
 
 // tableSettings holds the spec's profile defaults (bot guard profiles §1): an
@@ -94,6 +96,7 @@ type rawProfile struct {
 // defaults, the startup flags, so a process started after the field went away
 // agrees with the running one; one outside the owner's bounds (global
 // 50-100000, per IP 2-1000 per second) takes it too and is named in rejected.
+// The "lobby" object never keeps last: decodeLobby reads it whole.
 func decodeSettings(b []byte, last, defaults Settings) (s Settings, rejected []string, err error) {
 	var raw struct {
 		Profiles *struct {
@@ -107,6 +110,8 @@ func decodeSettings(b []byte, last, defaults Settings) (s Settings, rejected []s
 		Floor              *float64 `json:"floor"`
 		ConnRateLimit      *float64 `json:"connRateLimit"`
 		ConnRateLimitPerIP *float64 `json:"connRateLimitPerIp"`
+
+		Lobby json.RawMessage `json:"lobby"` // read whole by decodeLobby
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return last, nil, err
@@ -156,7 +161,9 @@ func decodeSettings(b []byte, last, defaults Settings) (s Settings, rejected []s
 	}
 	rateField(raw.ConnRateLimit, 50, 100000, "connRateLimit", &s.ConnRateLimit, defaults.ConnRateLimit)
 	rateField(raw.ConnRateLimitPerIP, 2, 1000, "connRateLimitPerIp", &s.ConnRateLimitPerIP, defaults.ConnRateLimitPerIP)
-	return s, rejected, nil
+	lobby, lobbyRejected := decodeLobby(raw.Lobby)
+	s.Lobby = lobby
+	return s, append(rejected, lobbyRejected...), nil
 }
 
 // decodeProfile applies one new-shape profile object over p and returns the
