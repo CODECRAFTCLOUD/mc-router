@@ -64,8 +64,9 @@ type rawLobby struct {
 // decodeLobby reads the "lobby" object (contract C2). Unlike the profiles, an
 // absent object is every lobby off, so the switches follow the API (a rollback
 // turns them off). A switch whose number is absent, null or out of bounds is
-// off; the router has no default for either number. An unreadable object, or
-// more than 200 canary ids, is every lobby off.
+// off; the router has no default for either number. An unreadable object, more
+// than 200 canary ids, or a non-empty canary list with no usable id is every
+// lobby off.
 func decodeLobby(b json.RawMessage) (l LobbySettings, rejected []string) {
 	if len(b) == 0 || string(b) == "null" {
 		return LobbySettings{}, nil
@@ -100,7 +101,9 @@ func decodeLobby(b json.RawMessage) (l LobbySettings, rejected []string) {
 			ids = append(ids, id)
 		}
 	}
-	if len(ids) > maxCanaryIDs {
+	// More than 200 ids, or a non-empty list that keeps none (ruling R-2), fails
+	// closed: an unusable canary list must never mean every server.
+	if len(ids) > maxCanaryIDs || len(r.CanaryServerIDs) > 0 && len(ids) == 0 {
 		return LobbySettings{}, append(rejected, "lobby.canaryServerIds")
 	}
 	slices.Sort(ids)

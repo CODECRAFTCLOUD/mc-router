@@ -143,3 +143,54 @@ func TestGuardUnparseableSettingsTurnsEveryLobbyOff(t *testing.T) {
 	before.Lobby = LobbySettings{}
 	assert.Equal(t, before, f.g.Settings(), "the other fields keep the last settings")
 }
+
+// Ruling R-2: a non-empty canary list that keeps no id fails closed.
+func TestDecodeSettingsCanaryListWithNoUsableIDTurnsLobbiesOff(t *testing.T) {
+	base := LegacySettings(false, false, 6, 5, 500, 20)
+	for _, list := range []string{`[1,2]`, `[""]`, `["a,b"]`, `[null]`} {
+		s, rejected, err := decodeSettings(withLobby(`{"javaWaiting":true,"bedrockWaiting":true,"bot":true,
+			"javaMaxProtocol":774,"botRatePerMinute":6,"canaryServerIds":`+list+`}`), base, base)
+		require.NoError(t, err)
+		assert.Equal(t, LobbySettings{}, s.Lobby, list)
+		assert.Contains(t, rejected, "lobby.canaryServerIds", list)
+	}
+	s, rejected, err := decodeSettings(withLobby(`{"bot":true,"botRatePerMinute":6,"canaryServerIds":[]}`), base, base)
+	require.NoError(t, err)
+	assert.True(t, s.Lobby.Bot, "an empty list is every server")
+	assert.Empty(t, rejected)
+}
+
+// Review Focus 4: a garbage lobby value turns every lobby off and leaves every
+// other field exactly as the same key without lobby decodes.
+func TestDecodeSettingsGarbageLobbyTurnsLobbiesOffAndKeepsTheRest(t *testing.T) {
+	base := LegacySettings(false, false, 6, 5, 500, 20)
+	on, _, err := decodeSettings(withLobby(`{"javaWaiting":true,"bedrockWaiting":true,"bot":true,
+		"javaMaxProtocol":774,"botRatePerMinute":6}`), base, base)
+	require.NoError(t, err)
+	require.True(t, on.Lobby.Bot)
+	today, _, err := decodeSettings([]byte(todayShape), on, base)
+	require.NoError(t, err)
+	for _, garbage := range []string{`5`, `"x"`, `[]`, `true`, `{"javaWaiting":"yes"}`, `{"canaryServerIds":"a"}`,
+		`{"javaMaxProtocol":1e400}`} {
+		s, rejected, err := decodeSettings(withLobby(garbage), on, base)
+		require.NoError(t, err, garbage)
+		assert.Equal(t, today, s, garbage)
+		assert.Equal(t, LobbySettings{}, s.Lobby, garbage)
+		assert.Contains(t, rejected, "lobby", garbage)
+	}
+}
+
+func TestGuardGarbageLobbyKeepsEveryOtherField(t *testing.T) {
+	f, mr := newGuard(t)
+	require.NoError(t, mr.Set("settings", string(withLobby(`{"bot":true,"botRatePerMinute":6}`))))
+	f.g.poll(t.Context())
+	require.True(t, f.g.Lobby().Bot)
+	require.NoError(t, mr.Set("settings", todayShape))
+	f.g.poll(t.Context())
+	today := f.g.Settings()
+	require.NoError(t, mr.Set("settings", string(withLobby(`{"bot":true,"botRatePerMinute":6}`))))
+	f.g.poll(t.Context())
+	require.NoError(t, mr.Set("settings", string(withLobby(`"garbage"`))))
+	f.g.poll(t.Context())
+	assert.Equal(t, today, f.g.Settings())
+}
