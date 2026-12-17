@@ -30,6 +30,13 @@ type Session struct {
 	// CreatedAt is set by Relay.Register (UTC) and travels with the session, so
 	// HardReap measures from the first signal on every replica that adopts it.
 	CreatedAt time.Time `json:"createdAt"`
+	// Lobby marks a waiting-lobby session, counted under ServerID, the server
+	// the player waits for (spec N-6); XUID is the verified player's. Exempt:
+	// a failure of this session is never written to the failure memory (it
+	// followed the lobby's own transfer, ruling M14).
+	Lobby  bool   `json:"lobby,omitempty"`
+	XUID   string `json:"xuid,omitempty"`
+	Exempt bool   `json:"exempt,omitempty"`
 }
 
 // Registry maps an ICE ufrag pair ("serverUfrag:clientUfrag") to its Session

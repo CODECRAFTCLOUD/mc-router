@@ -104,18 +104,21 @@ func (b *BotJoin) mint(s Session, bound bool, created time.Time) {
 // botAttempt counts one POST /v1/join for a routed server and, under attack while
 // the bedrock profile filters, checks it. It answers the client itself and
 // returns false when the join is refused; checked is true when Verify already
-// ran (no shadow check is then needed).
-func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend) (checked, ok bool) {
+// ran (no shadow check is then needed). A join whose player holds a waiting
+// marker (held) is not counted (spec N-1) but is checked as any other.
+func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend, held bool) (checked, ok bool) {
 	bot, s := j.s.o.Bot, j.s
 	id := b.ServerID
 	if bot == nil || id == "" {
 		return false, true
 	}
-	if j.localPort != s.o.SignalPort {
+	switch {
+	case held: // not counted: a crowd released from the waiting lobby is not a join burst
+	case j.localPort != s.o.SignalPort:
 		// Ruling 5: every legacy join comes from the relay's address, so it is
 		// counted for the legacy-rate alert but never fed to the detector.
 		bot.Metrics.JoinAttempts.WithLabelValues(id, "unknown", "legacy").Inc()
-	} else {
+	default:
 		key, canKnow := botguard.Source(j.src, j.trusted)
 		known := false
 		if canKnow {
@@ -141,13 +144,7 @@ func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend) (checked
 // account per server. Missing signing keys and store errors let it through.
 func (j *join) verifyUnderAttack(ctx context.Context, offer []byte, id string) bool {
 	s, bot := j.s, j.s.o.Bot
-	var who Identity
-	err := ErrNoSigningKeys
-	if s.o.Identity != nil {
-		hold, cancel := context.WithDeadline(ctx, j.start.Add(s.o.WakeHold))
-		who, err = s.o.Identity.Verify(hold, string(offer))
-		cancel()
-	}
+	who, err := j.verify(ctx, offer)
 	switch {
 	case errors.Is(err, ErrNoSigningKeys): // Ruling 6: fail open, alerted on
 		j.unverified = true // counted by answer once the join is really let through

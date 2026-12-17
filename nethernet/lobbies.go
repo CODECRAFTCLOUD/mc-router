@@ -3,6 +3,9 @@ package nethernet
 import (
 	"net/netip"
 	"sync"
+
+	"github.com/itzg/mc-router/botguard"
+	"github.com/itzg/mc-router/lobby"
 )
 
 // The lobby Service's port names (contract C3, ruling C1).
@@ -40,4 +43,14 @@ func (t *LobbyTable) set(b LobbyBackend, ok bool) {
 	t.mu.Lock()
 	t.waiting, t.ok = b, ok
 	t.mu.Unlock()
+}
+
+// LobbyHooks wire the Bedrock waiting lobby into the signal server; nil (no
+// router state store) is no lobby work at all, every join as today.
+type LobbyHooks struct {
+	Store    *botguard.Store
+	Metrics  *lobby.Metrics
+	Settings func() botguard.LobbySettings // the settings key's lobby object, as last read
+	Table    *LobbyTable
+	Healthy  func() bool // the waiting lobby's health checker
 }
