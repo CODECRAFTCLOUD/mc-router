@@ -27,6 +27,18 @@ const (
 	modeTTL           = 7 * 24 * time.Hour
 	errorLogEvery     = time.Minute
 	cacheSweepEvery   = time.Minute
+
+	// The lobby keys (lobby_store.go). LobbyLoopLimit counts the waiting-lobby
+	// hops of one wait: the first route, the "asleep, wakeable" return, the
+	// drain and the bot-lobby pass, with room for two drain re-spins.
+	lobbyFailTTL         = time.Hour
+	lobbyLoopWindow      = 10 * time.Minute
+	LobbyLoopLimit       = 6
+	waitingMarkerTTL     = 60 * time.Second
+	WaitingMarkerRefresh = 20 * time.Second
+	waitingMarkerGrace   = 30 * time.Second
+	botLobbyMarkerTTL    = 15 * time.Minute
+	botLobbyRateTTL      = 120 * time.Second
 )
 
 // Store is the router state store (a dedicated Dragonfly). Every call has a
@@ -48,6 +60,7 @@ type Store struct {
 	// parseLogged is when an unreadable atkseen record was last logged, per key.
 	parseLogged map[string]time.Time
 
+	stickLogged      atomic.Bool  // the store's missing STICK was logged (lobby_store.go)
 	answered, failed atomic.Int64 // calls since the guard's last tick
 	loggedAt         atomic.Int64 // unix nanos of the last error log line
 }

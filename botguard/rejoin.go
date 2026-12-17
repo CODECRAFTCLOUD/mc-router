@@ -92,6 +92,27 @@ func (s *Store) Rejoin(ctx context.Context, serverID, source, name string, now t
 	return pass, nil
 }
 
+// RejoinPassHeld reports whether source holds a rejoin pass on serverID (one
+// the challenge earned or the API's bot-lobby pass wrote): the local cache,
+// then the store. It never writes. Unlike Rejoin it does not fail open: on a
+// store error it answers (false, err) and the caller decides.
+func (s *Store) RejoinPassHeld(ctx context.Context, serverID, source string, now time.Time) (bool, error) {
+	key := "rj:" + serverID + ":" + source
+	ms := now.UnixMilli()
+	s.mu.Lock()
+	local := s.rj[key]
+	s.mu.Unlock()
+	if local.PassUntil > ms {
+		return true, nil
+	}
+	vs, err := s.mget(ctx, "rejoin_pass", []string{key})
+	if err != nil {
+		return false, err
+	}
+	remote, ok := decodeRejoin(vs[0])
+	return ok && remote.PassUntil > ms, nil
+}
+
 func decodeRejoin(v any) (st rejoinState, ok bool) {
 	raw, ok := v.(string)
 	return st, ok && json.Unmarshal([]byte(raw), &st) == nil
