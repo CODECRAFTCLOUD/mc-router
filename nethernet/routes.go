@@ -23,6 +23,11 @@ type Backend struct {
 	LegacyPort int
 	AsleepMOTD string
 	Mint       bool // its sessions may add known-good sources (AnnotationKnownGoodMint)
+	// WaitingLobby is AnnotationWaitingLobby: "on", "maintenance" or "".
+	WaitingLobby string
+	// LobbyHost is the normalized lobby name, one of the route's hosts: a join
+	// whose normalizeHost(Host) equals it is a lobby-name join (spec N-m7).
+	LobbyHost string
 }
 
 // Tracker learns which server ids have a route: Track when one is upserted,

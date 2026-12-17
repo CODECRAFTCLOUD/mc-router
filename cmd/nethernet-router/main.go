@@ -56,6 +56,7 @@ type Config struct {
 	ApiUrl                    string        `usage:"Base URL of the uniz.host API (the wake endpoint)"`
 	ApiToken                  string        `usage:"Required. The router's own token for the API's NetherNet wake endpoint"`
 	Namespace                 string        `default:"game" usage:"Namespace whose Services publish NetherNet routes"`
+	LobbyWaitingService       string        `default:"uniz-lobby-velocity" usage:"Name of the waiting lobby's Service in --namespace (ports minecraft and geyser)"`
 	WakeHold                  time.Duration `default:"25s" usage:"How long a join to an asleep server is held while it boots (the client waits 30s)"`
 	ProbeTimeout              time.Duration `default:"300ms" usage:"Dial timeout of the backend readiness probe"`
 	IdentityJwksUrl           string        `default:"https://authorization.franchise.minecraft-services.net/.well-known/keys" usage:"Microsoft's JWKS for the Minecraft identity token"`
@@ -302,7 +303,8 @@ func run(cfg *Config) error {
 		routes.SetTracker(bot.Guard)
 		go bot.Run(ctx)
 	}
-	if err := nethernet.WatchServices(ctx, kube, cfg.Namespace, routes); err != nil {
+	lobbies := &nethernet.LobbyTable{}
+	if err := nethernet.WatchServices(ctx, kube, cfg.Namespace, routes, lobbies, cfg.LobbyWaitingService); err != nil {
 		return err
 	}
 

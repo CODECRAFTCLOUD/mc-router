@@ -32,6 +32,7 @@ func TestConfigDefaults(t *testing.T) {
 	assert.Equal(t, 31000, c.LegacyPortMax)
 	assert.Equal(t, []string{"uniz.host", "mc.uniz.host"}, c.TlsDomains)
 	assert.Equal(t, "game", c.Namespace)
+	assert.Equal(t, "uniz-lobby-velocity", c.LobbyWaitingService, "ruling C1")
 	assert.Equal(t, 25*time.Second, c.WakeHold)
 	assert.Equal(t, 300*time.Millisecond, c.ProbeTimeout)
 	assert.Equal(t, "https://authorization.franchise.minecraft-services.net/.well-known/keys", c.IdentityJwksUrl)
