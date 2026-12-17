@@ -856,7 +856,8 @@ func (g *Guard) SaveForTest(ctx context.Context) {
 // poll reads the settings key and the admin-clear stamps of known servers.
 // A store error keeps the last settings read. A missing key keeps them too,
 // except the rate limits, which take the flag values as a process started then
-// would. It returns the error of the settings read.
+// would, and the lobbies, which go off (as they do on an unreadable key). It
+// returns the error of the settings read.
 func (g *Guard) poll(ctx context.Context) error {
 	b, found, err := g.st.get(ctx, "settings", "settings")
 	readErr := err
@@ -867,10 +868,12 @@ func (g *Guard) poll(ctx context.Context) error {
 	case !found:
 		g.m.settingsMissing.Inc()
 		g.settings.ConnRateLimit, g.settings.ConnRateLimitPerIP = g.cfg.Defaults.ConnRateLimit, g.cfg.Defaults.ConnRateLimitPerIP
+		g.settings.Lobby = LobbySettings{} // the lobbies follow the API: no key, no lobby
 	default:
 		s, rejected, err := decodeSettings(b, g.settings, g.cfg.Defaults)
 		if err != nil {
 			g.m.settingsMissing.Inc()
+			g.settings.Lobby = LobbySettings{} // an unreadable key turns every lobby off
 			logrus.WithError(err).Warn("botguard: unreadable settings key; keeping the last settings")
 		} else {
 			g.settings = s

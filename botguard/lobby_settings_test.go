@@ -117,3 +117,29 @@ func TestJavaVersionOK(t *testing.T) {
 func TestSettingsStillComparable(t *testing.T) {
 	_ = Settings{} == Settings{}
 }
+
+// lobbyOn is a settings key with every lobby on.
+const lobbyOn = `{"lobby":{"javaWaiting":true,"bedrockWaiting":true,"bot":true,"javaMaxProtocol":774,"botRatePerMinute":6}}`
+
+func TestGuardMissingSettingsKeyTurnsEveryLobbyOff(t *testing.T) {
+	f, mr := newGuard(t)
+	require.NoError(t, mr.Set("settings", lobbyOn))
+	f.g.poll(t.Context())
+	require.True(t, f.g.Lobby().JavaWaiting)
+	mr.Del("settings")
+	f.g.poll(t.Context())
+	assert.Equal(t, LobbySettings{}, f.g.Lobby())
+}
+
+func TestGuardUnparseableSettingsTurnsEveryLobbyOff(t *testing.T) {
+	f, mr := newGuard(t)
+	require.NoError(t, mr.Set("settings", lobbyOn))
+	f.g.poll(t.Context())
+	require.True(t, f.g.Lobby().Bot)
+	before := f.g.Settings()
+	require.NoError(t, mr.Set("settings", `not json`))
+	f.g.poll(t.Context())
+	assert.Equal(t, LobbySettings{}, f.g.Lobby())
+	before.Lobby = LobbySettings{}
+	assert.Equal(t, before, f.g.Settings(), "the other fields keep the last settings")
+}
