@@ -436,3 +436,32 @@ func TestBedrockMarkerExemptsOneJoinPerMinute(t *testing.T) {
 	}
 	assert.Equal(t, 2.0, f.attempts("unknown", "host"), "the first join is exempt, the next two are counted")
 }
+
+// Fix round 1, M-2: a failure after the keys are written gives them their
+// 30 s grace at once.
+func TestBedrockLobbyLateFailureEndsKeys(t *testing.T) {
+	f := newLobbyFixture(t, false)
+	f.opts.WakeHold = 300 * time.Millisecond
+	f.publishLobby(false, "maintenance")
+	f.geyser.setStatus(func(int32) int { return http.StatusInternalServerError })
+	addr := f.serve(t, 19132)
+	resp, _ := sigDo(t, addr, sigReq{body: f.validOffer(t)})
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "today's wake path, then its 503")
+	assert.Equal(t, 1.0, f.fallbacks("dial"))
+	require.Eventually(t, func() bool {
+		return f.mr.TTL(lwmKey) > 0 && f.mr.TTL(lwmKey) <= 30*time.Second && f.mr.TTL(lxKey) <= 30*time.Second
+	}, 2*time.Second, 10*time.Millisecond, "keys cut to the grace")
+}
+
+// Fix round 1, M-3: a marker keeps a legacy join out of nothing: the
+// legacy-rate counter still counts it (only the detector skips marker holders).
+func TestBedrockMarkerStillCountsLegacyJoins(t *testing.T) {
+	f := newLobbyFixture(t, false)
+	f.mr.Set(lwmKey, "1")
+	addr := f.serve(t, sigLegacy)
+	resp, _ := sigDo(t, addr, sigReq{host: fmt.Sprintf("82.26.104.95:%d", sigLegacy), body: f.validOffer(t)})
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, 1.0, f.attempts("unknown", "legacy"))
+}

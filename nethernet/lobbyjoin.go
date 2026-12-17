@@ -159,10 +159,15 @@ func (j *join) answerLobby(ctx context.Context, req *http.Request, offer []byte,
 		j.lobbyFallback(b, "store_error")
 		return false
 	}
-	// From here a failure leaves the marker and the record to expire (60 s).
+	// From here a failure cuts the marker and the record to their 30 s grace
+	// (off the join's path), as at a session's end. The loop-guard hop stays
+	// counted: the store has no call that gives it back.
 	fail := func(err error) bool {
 		logrus.WithError(err).WithField("serverId", b.ServerID).Warn("nethernet: waiting lobby refused the join: today's behaviour")
 		j.lobbyFallback(b, "dial")
+		go func() {
+			_ = h.Store.EndLobbyKeys(context.Background(), b.ServerID, botguard.BedrockPlayerKey(xuid), xuid)
+		}()
 		return false
 	}
 	resp, answer, err := s.forward(ctx, Backend{ServerID: b.ServerID, Addr: lb.Signal}, req, "", offer)

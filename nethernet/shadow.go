@@ -106,8 +106,8 @@ func (b *BotJoin) mint(s Session, bound bool, created time.Time) {
 // the bedrock profile filters, checks it. It answers the client itself and
 // returns false when the join is refused; checked is true when Verify already
 // ran (no shadow check is then needed). An uncounted join (its player holds a
-// waiting marker, spec N-1; at most one a minute) is not counted but is
-// checked as any other.
+// waiting marker, spec N-1; at most one a minute) is kept out of the detector
+// but is checked as any other.
 func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend, uncounted bool) (checked, ok bool) {
 	bot, s := j.s.o.Bot, j.s
 	id := b.ServerID
@@ -115,11 +115,11 @@ func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend, uncounte
 		return false, true
 	}
 	switch {
-	case uncounted: // a crowd released from the waiting lobby is not a join burst
 	case j.localPort != s.o.SignalPort:
 		// Ruling 5: every legacy join comes from the relay's address, so it is
 		// counted for the legacy-rate alert but never fed to the detector.
 		bot.Metrics.JoinAttempts.WithLabelValues(id, "unknown", "legacy").Inc()
+	case uncounted: // the detector only: a crowd released from the waiting lobby is not a join burst
 	default:
 		key, canKnow := botguard.Source(j.src, j.trusted)
 		known := false
