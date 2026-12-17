@@ -21,6 +21,9 @@ const (
 	StateHandshaking State = 0
 	StateStatus      State = 1
 	StateLogin       State = 2
+	// StateTransfer is a login that a server's transfer sent here (1.20.5+);
+	// a Login Start follows it, as after StateLogin.
+	StateTransfer State = 3
 )
 
 var trimLimit = 64

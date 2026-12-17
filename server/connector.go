@@ -446,8 +446,8 @@ func (c *Connector) HandleConnection(frontendConn net.Conn) {
 			Debug("Got handshake")
 
 		var playerInfo *PlayerInfo = nil
-		if handshake.NextState == mcproto.StateLogin {
-			playerInfo, err = c.readPlayerInfo(handshake.ProtocolVersion, bufferedReader, clientAddr, handshake.NextState)
+		if handshake.NextState == mcproto.StateLogin || handshake.NextState == mcproto.StateTransfer {
+			playerInfo, err = c.readPlayerInfo(handshake.ProtocolVersion, bufferedReader, clientAddr, mcproto.StateLogin)
 			if err != nil {
 				if errors.Is(err, io.EOF) {
 					logrus.
@@ -707,7 +707,7 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 	if c.bot != nil && isJoinIntent(nextState) {
 		if botID, _ = c.routes.GetBotGuardInfo(resolvedHost); botID != "" {
 			botSrc, botSrcOK = c.botSource(frontendConn, clientAddr)
-			// no name (transfer intent, or a truncated or empty Login Start): the wait is the source's
+			// no name (a truncated or empty Login Start, or an intent past 3): the wait is the source's
 			name := ""
 			if playerInfo != nil {
 				name = playerInfo.Name
@@ -929,7 +929,7 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 	// shared with AdoptSession, so an adopted session is counted the same way
 	c.countActive(serverAddress, backendHostPort, scalingTarget, playerInfo)
 	// Status connections only reset the timer when explicitly configured.
-	if scalingTarget != nil && (nextState == mcproto.StateLogin || (nextState == mcproto.StateStatus && c.statusResetsDownTimer)) && c.downScaler != nil {
+	if scalingTarget != nil && (nextState == mcproto.StateLogin || nextState == mcproto.StateTransfer || (nextState == mcproto.StateStatus && c.statusResetsDownTimer)) && c.downScaler != nil {
 		// The Docker event that fires during wake-up may have started a new
 		// timer after our pre-wake Cancel call.
 		c.downScaler.Cancel(scalingTarget)

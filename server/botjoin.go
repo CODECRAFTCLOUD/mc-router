@@ -69,7 +69,7 @@ func trustedProxyHeader(h *proxyproto.Header) bool {
 // admit counts one join attempt and, while the server is under attack and its
 // profile filters (Guard.Filtering: the profile's mitigation, not paused), runs
 // the rejoin challenge for an unknown source; name
-// is the Login Start name ("" for transfer intent), which the wait is kept per;
+// is the Login Start name ("" when it has none), which the wait is kept per;
 // protocol picks the form of the kick (kickBot, style.go).
 // It returns false after kicking. Any store error lets the attempt through.
 // Each challenged attempt is counted in bot_challenge_total by its result.

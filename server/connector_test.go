@@ -300,3 +300,69 @@ func TestConnectorDynamicProxyProtocol(t *testing.T) {
 		})
 	}
 }
+
+// A transfer handshake (intent 3) is followed by a Login Start like a login, so
+// the per-server wake allowlist sees the player's name.
+func TestTransferIntentReadsLoginStart(t *testing.T) {
+	l := newBotLab(t, botLabOpts{asleep: true})
+	l.routes.SetWakeConfig(botHost, "", []string{"Steve"})
+
+	conn := l.dialAs(t, botSrc, intentXfer, "Steve")
+	got := reply(conn)
+	assert.Contains(t, got, "➜ กำลังเปิดเซิร์ฟ", "the wake kick, not the deny kick")
+	select {
+	case <-l.woke:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the transfer did not wake the server")
+	}
+}
+
+// A 26.4 client may append ?key=value to the handshake host: the route lookup
+// uses the host without it, and the backend gets the client's bytes unchanged.
+func TestHostQueryIsCutForLookupButReplayed(t *testing.T) {
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer backendLn.Close()
+	got := make(chan []byte, 1)
+
+	routes := NewRoutes(t.Context())
+	routes.CreateMapping("paper.example.test", backendLn.Addr().String(), nil, nil, nil, "", "")
+	c := NewConnector(t.Context(), routes, nil, discardMetricsBuilder{}.BuildConnectorMetrics(), false, false, nil, false)
+	ln, err := c.createListener("127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	go c.acceptConnections(ln, 0)
+
+	var sent bytes.Buffer
+	_ = writeTestPacket(&sent, 0x00, func(w io.Writer) {
+		_ = mcproto.WriteVarInt(w, 772)
+		_ = mcproto.WriteString(w, "paper.example.test?foo=bar")
+		_, _ = w.Write([]byte{0x63, 0xdd})
+		_ = mcproto.WriteVarInt(w, 2)
+	})
+	_ = writeTestPacket(&sent, 0x00, func(w io.Writer) { _ = mcproto.WriteString(w, "steve") })
+	go func() {
+		conn, err := backendLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, sent.Len())
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, _ := io.ReadFull(conn, buf)
+		got <- buf[:n]
+	}()
+
+	client, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer client.Close()
+	_, err = client.Write(sent.Bytes())
+	require.NoError(t, err)
+
+	select {
+	case b := <-got:
+		assert.Equal(t, sent.Bytes(), b, "the replayed handshake keeps the query")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the backend got no connection: the host was not routed")
+	}
+}

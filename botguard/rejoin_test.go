@@ -17,7 +17,7 @@ import (
 
 const rjSrv, rjSrc = "srv-1", "1.2.3.4"
 
-// rejoinAt is an attempt with no Login Start name (transfer intent): the wait
+// rejoinAt is an attempt with no Login Start name (truncated or empty): the wait
 // is the source's own.
 func rejoinAt(t *testing.T, st *Store, at time.Time) bool {
 	t.Helper()

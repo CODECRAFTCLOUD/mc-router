@@ -79,6 +79,9 @@ type botLab struct {
 	woke     chan struct{}
 	accepted atomic.Int32 // connections that sent bytes (proxied sessions)
 	dialed   atomic.Int32 // every TCP connection, the wake path's probe included
+	// host and protocol are what dialHandshake sends ("" and 0: botHost, 758).
+	host     string
+	protocol int
 }
 
 // newBotLab runs a real PROXY-protocol listener in front of one routed server,
@@ -180,9 +183,24 @@ func (l *botLab) dial(t *testing.T, src string, intent mcproto.State) net.Conn {
 	return l.dialAs(t, src, intent, "steve")
 }
 
-// dialAs is dial with the Login Start name for intent 2; src "" sends no
-// PROXY header.
+// dialAs is dial with the Login Start name for intents 2 and 3; src "" sends
+// no PROXY header.
 func (l *botLab) dialAs(t *testing.T, src string, intent mcproto.State, name string) net.Conn {
+	t.Helper()
+	conn := l.dialHandshake(t, src, intent)
+	switch intent {
+	case intentJoin, intentXfer:
+		require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) { _ = mcproto.WriteString(w, name) }))
+	case intentPing:
+		require.NoError(t, writeTestPacket(conn, 0x00, nil))
+	}
+	return conn
+}
+
+// dialHandshake opens a connection from src (a PROXY header unless src is
+// "") and sends only the handshake, to l.host (default botHost) at
+// l.protocol (default 758).
+func (l *botLab) dialHandshake(t *testing.T, src string, intent mcproto.State) net.Conn {
 	t.Helper()
 	conn, err := net.Dial("tcp", l.addr)
 	require.NoError(t, err)
@@ -191,18 +209,19 @@ func (l *botLab) dialAs(t *testing.T, src string, intent mcproto.State, name str
 		_, err = fmt.Fprintf(conn, "PROXY TCP4 %s 10.0.0.1 40000 25565\r\n", src)
 		require.NoError(t, err)
 	}
+	host, protocol := l.host, l.protocol
+	if host == "" {
+		host = botHost
+	}
+	if protocol == 0 {
+		protocol = 758
+	}
 	require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) {
-		_ = mcproto.WriteVarInt(w, 758)
-		_ = mcproto.WriteString(w, botHost)
+		_ = mcproto.WriteVarInt(w, int32(protocol))
+		_ = mcproto.WriteString(w, host)
 		_, _ = w.Write([]byte{0x63, 0xdd})
 		_ = mcproto.WriteVarInt(w, int32(intent))
 	}))
-	switch intent {
-	case intentJoin:
-		require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) { _ = mcproto.WriteString(w, name) }))
-	case intentPing:
-		require.NoError(t, writeTestPacket(conn, 0x00, nil))
-	}
 	return conn
 }
 
@@ -406,12 +425,32 @@ func TestBotJoinStatusPingDoesNotTouchRejoin(t *testing.T) {
 	assert.Equal(t, 2.0, l.attempts("unknown"), "the ping is not a join attempt")
 }
 
+// A transfer carries a Login Start name like a login, so its wait is per name.
 func TestBotJoinTransferIntentIsChallenged(t *testing.T) {
 	l := newBotLab(t, botLabOpts{mitigation: true})
 	l.guard.ForceAttackForTest(botID)
 
 	assertAttackKick(t, l.join(t, botSrc, intentXfer))
 	assert.Equal(t, 1.0, l.attempts("unknown"))
+	assert.Eventually(t, func() bool { return l.mr.Exists("rjn:" + botID + ":" + botSrc + ":steve") },
+		2*time.Second, 10*time.Millisecond, "the wait is the name's")
+	assert.False(t, l.mr.Exists("rj:"+botID+":"+botSrc), "not the source's")
+}
+
+// A transfer whose Login Start never arrives (the client half-closed after the
+// handshake) has no name: its wait is the source's.
+func TestBotJoinTransferWithoutNameWaitsOnSource(t *testing.T) {
+	l := newBotLab(t, botLabOpts{mitigation: true})
+	l.guard.ForceAttackForTest(botID)
+
+	conn := l.dialHandshake(t, botSrc, intentXfer)
+	require.NoError(t, conn.(*net.TCPConn).CloseWrite())
+	assertAttackKick(t, reply(conn))
+	assert.Eventually(t, func() bool { return l.mr.Exists("rj:" + botID + ":" + botSrc) },
+		2*time.Second, 10*time.Millisecond, "the wait is the source's")
+	for _, k := range l.mr.Keys() {
+		assert.False(t, strings.HasPrefix(k, "rjn:"), k)
+	}
 }
 
 // Review I1: every handshake the wake branch would act on (NextState > 1) is

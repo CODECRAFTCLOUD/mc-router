@@ -8,7 +8,7 @@ import (
 
 // rejoinState is one Java rejoin challenge on one server, stored as JSON
 // {first,last,passUntil} (unix ms). rj:<server_id>:<source> holds the source's
-// pass, and the wait of attempts with no Login Start name (transfer intent);
+// pass, and the wait of attempts with no Login Start name;
 // rjn:<server_id>:<source>:<name> holds the wait of one name (no pass).
 type rejoinState struct {
 	First     int64 `json:"first"`
@@ -24,7 +24,8 @@ const maxRejoinName = 16
 // attack (owner, 2026-12-10, readiness review B1). The wait is per Login Start
 // name within the source: only a retry under the same name inside 5 s restarts
 // it, and any name that waited 5 s passes and opens the whole source for 10
-// minutes. name "" (transfer intent) waits on the source alone. A pass in the
+// minutes. A transfer (intent 3) carries a Login Start name like a login;
+// name "" (a truncated or empty Login Start) waits on the source alone. A pass in the
 // local cache or in the store counts, because the relay can send the retry to
 // another replica. The decision uses the local state and the store read; the
 // store write is asynchronous. A read error passes (fails open).
