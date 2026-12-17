@@ -21,10 +21,11 @@ type relayDir struct {
 	// and holds what a pause cut from a write when Run returns errPaused.
 	pending []byte
 	// sawEOF: src reached EOF. Set before Run means the direction had already ended.
-	sawEOF bool
-	err    error // what Run returned; read only after done is closed
-	paused atomic.Bool
-	done   chan struct{}
+	sawEOF  bool
+	err     error        // what Run returned; read only after done is closed
+	written atomic.Int64 // bytes written to dst so far, across Run's calls
+	paused  atomic.Bool
+	done    chan struct{}
 	// observe, when set, sees every read before it is written and reports after
 	// the write; its eof sees the read error that ends the direction (not a
 	// pause: the session goes on elsewhere).
@@ -87,6 +88,7 @@ func (r *relayDir) Run() (n int64, err error) {
 func (r *relayDir) write(b []byte, n int64) (int64, error) {
 	m, err := r.dst.Write(b)
 	n += int64(m)
+	r.written.Add(int64(m))
 	if err != nil && r.paused.Load() && errors.Is(err, os.ErrDeadlineExceeded) {
 		r.pending = append([]byte(nil), b[m:]...)
 		return n, errPaused

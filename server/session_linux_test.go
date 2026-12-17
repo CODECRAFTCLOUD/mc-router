@@ -7,6 +7,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -287,4 +288,60 @@ func TestPauseSkipsDirectionEndedWithError(t *testing.T) {
 	assert.False(t, ok, "a session with a direction that failed must not be handed over")
 	assert.False(t, <-handedOver)
 	assert.Equal(t, int32(1), spy.relay.Load(), "the relay error is recorded in this process")
+}
+
+// Review focus 3: a lobby session that reached the game before a handover is
+// never written as a failure after it, and the facts carry the lobby fields.
+func TestAdoptedLobbySessionKeepsReached(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{asleep: true}})
+	l.waitingH.next.Store(true)
+	l.waiting.extra.Store(128 << 10)
+	l.waiting.hold = make(chan struct{})
+
+	conn := l.dialAs(t, botSrc, intentJoin, "steve")
+	require.Equal(t, waitingHi, reply(conn))
+	got := make(chan int64, 1)
+	go func() {
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		n, _ := io.Copy(io.Discard, conn)
+		got <- n
+	}()
+	require.Eventually(t, func() bool {
+		s := l.c.sessionList()
+		return len(s) == 1 && s[0].b2c.written.Load() >= 128<<10
+	}, 5*time.Second, 10*time.Millisecond, "the client got the lobby's 128 KB")
+
+	paused := l.c.PauseAll()
+	require.Len(t, paused, 1)
+	f := paused[0].Facts
+	assert.Equal(t, "waiting", f.Lobby)
+	assert.Equal(t, botID, f.LobbyServerID)
+	assert.Equal(t, pkOf("steve"), f.LobbyKey)
+	assert.True(t, f.LobbyReached, "the pause writes reached into the facts")
+	assert.False(t, f.LobbyExempt)
+	require.NoError(t, l.c.AdoptSession(paused[0]))
+	paused[0].Close()
+
+	close(l.waiting.hold) // 0 further bytes, then the lobby closes
+	l.assertNoFailure(t, "steve")
+	assert.Equal(t, int32(0), l.waitingH.checks.Load())
+
+	t.Run("the facts JSON round-trips the lobby fields", func(t *testing.T) {
+		in := SessionFacts{ServerAddress: "lobby:waiting", Lobby: "waiting", LobbyServerID: "abc",
+			LobbyKey: "j:1.2.3.4:steve", LobbyReached: true, LobbyExempt: true}
+		b, err := json.Marshal(in)
+		require.NoError(t, err)
+		var out SessionFacts
+		require.NoError(t, json.Unmarshal(b, &out))
+		assert.Equal(t, in, out)
+	})
+
+	t.Run("an old process's facts have no lobby", func(t *testing.T) {
+		var out SessionFacts
+		require.NoError(t, json.Unmarshal([]byte(`{"clientAddr":"1.2.3.4:1","serverAddress":"mc.example.com",
+			"resolvedHost":"mc.example.com","backendHostPort":"10.0.0.5:25565","began":"2026-12-18T00:00:00Z",
+			"cleanupMetrics":true,"cleanupCheckScaleDown":false}`), &out))
+		assert.Equal(t, "", out.Lobby)
+		assert.False(t, out.LobbyReached)
+	})
 }

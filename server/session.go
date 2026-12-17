@@ -34,6 +34,16 @@ type SessionFacts struct {
 	Began                 time.Time `json:"began"`
 	CleanupMetrics        bool      `json:"cleanupMetrics"`
 	CleanupCheckScaleDown bool      `json:"cleanupCheckScaleDown"`
+	// A lobby session (uniz fork; omitted otherwise, so an old process reads
+	// none and the handover protocol is unchanged). Lobby is "waiting" or
+	// "bot"; LobbyKey is the player key the waiting marker and the failure
+	// memory use; LobbyReached is set by a pause once the session reached the
+	// game; LobbyExempt means the failure memory is never written for it.
+	Lobby         string `json:"lobby,omitempty"`
+	LobbyServerID string `json:"lobbyServerId,omitempty"`
+	LobbyKey      string `json:"lobbyKey,omitempty"`
+	LobbyReached  bool   `json:"lobbyReached,omitempty"`
+	LobbyExempt   bool   `json:"lobbyExempt,omitempty"`
 }
 
 const (
@@ -55,6 +65,11 @@ type Session struct {
 	mu      sync.Mutex
 	state   int
 	verdict chan bool // PauseAll's answer to a paused pump: true = handed over
+
+	// lobbyEpoch is the waiting lobby's health epoch when this process routed
+	// the session (lobbyEpochSet); an adopted session has none.
+	lobbyEpoch    uint64
+	lobbyEpochSet bool
 }
 
 func newSession(facts SessionFacts, front, back net.Conn, clientAddr net.Addr, playerInfo *PlayerInfo, scalingTarget ScalingTarget) *Session {
@@ -301,6 +316,9 @@ func pauseSession(s *Session) (PausedSession, bool) {
 	p := PausedSession{Facts: s.Facts, originals: [2]net.Conn{s.Front, s.Back}}
 	p.PendC2B, p.EOFC2B = s.c2b.Pause()
 	p.PendB2C, p.EOFB2C = s.b2c.Pause()
+	if p.Facts.Lobby != "" {
+		p.Facts.LobbyReached = s.lobbyReached()
+	}
 	// a direction that failed ends the session here, with its error recorded, as the lab does
 	if s.relayErr() != nil {
 		s.verdict <- false
@@ -376,6 +394,10 @@ func (c *Connector) AdoptSession(p PausedSession) error {
 
 func (c *Connector) runAdopted(s *Session) {
 	f := s.Facts
+	if f.Lobby != "" {
+		c.runLobbySession(s)
+		return
+	}
 	if c.runCopyPhase(s) {
 		return
 	}

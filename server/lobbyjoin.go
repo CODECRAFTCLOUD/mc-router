@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/itzg/mc-router/botguard"
@@ -13,6 +14,15 @@ import (
 	"github.com/itzg/mc-router/mcproto"
 	"github.com/sirupsen/logrus"
 )
+
+// lobbyReachedBytes is how much the lobby sends a client before the session
+// counts as having reached the game (chunk data; a refused login or a failed
+// configuration stage sends a few KB). Retuned from the lab (spec item 14).
+const lobbyReachedBytes = 64 << 10
+
+// waitingMarkerRefresh is how often an open waiting-lobby session renews its
+// marker; a variable only so tests can shorten it.
+var waitingMarkerRefresh = botguard.WaitingMarkerRefresh
 
 // lobbyHealth is one lobby's health checker (*lobby.Checker).
 type lobbyHealth interface {
@@ -203,7 +213,7 @@ func (c *Connector) routeBotLobby(j *join) (handedOver, handled bool) {
 	}
 	c.bot.m.BotChallenge.WithLabelValues(j.serverID, "bot_lobby").Inc()
 	c.lobby.m.Routes.WithLabelValues("bot").Inc()
-	return c.startLobbySession(j, conn, "bot", "", false), true
+	return c.startLobbySession(j, conn, "bot", "", false, nil), true
 }
 
 // routeWaitingLobby sends a join to the waiting lobby when every condition
@@ -211,6 +221,7 @@ func (c *Connector) routeBotLobby(j *join) (handedOver, handled bool) {
 // caller runs today's code. No byte reaches the client before that answer.
 func (c *Connector) routeWaitingLobby(j *join, wake bool) (handedOver, handled bool) {
 	k := botguard.LobbyJavaWaiting
+	epoch := c.lobby.health["waiting"].Epoch() // before the health condition: a flip after it then differs
 	pk, reason := c.lobbyConditions(c.ctx, k, j.serverID, j.src, j.srcOK, j.name, j.protocol)
 	if reason != "" {
 		c.fallback(k, reason)
@@ -226,12 +237,24 @@ func (c *Connector) routeWaitingLobby(j *join, wake bool) (handedOver, handled b
 		c.fallback(k, "store_error")
 		return false, false
 	}
+	// The failure memory is never written after a transfer the lobby itself
+	// sent (ruling M14): the send-back and the drain arrive on the lobby name,
+	// the "asleep, wakeable" transfer inside the marker's grace, the bot-lobby
+	// pass with a live rj: pass. A transfer from elsewhere is not exempt.
+	exempt := j.intent == mcproto.StateTransfer && (j.lobbyName || j.held || c.passHeld(j))
 	if wake {
 		logrus.WithField("serverAddress", j.serverAddress).Info("Waking backend; player waits in the lobby")
 		c.fireWake(j.serverAddress, j.scalingTarget, j.waker)
 	}
 	c.lobby.m.Routes.WithLabelValues("waiting").Inc()
-	return c.startLobbySession(j, conn, "waiting", pk, false), true
+	return c.startLobbySession(j, conn, "waiting", pk, exempt, &epoch), true
+}
+
+// passHeld reports whether the join's source holds a rejoin pass; a store
+// error is no pass.
+func (c *Connector) passHeld(j *join) bool {
+	held, err := c.bot.store.RejoinPassHeld(c.ctx, j.serverID, j.src, c.bot.now())
+	return err == nil && held
 }
 
 // dialLobby dials lobby kind and writes the PROXY header (the lobby Velocity
@@ -264,13 +287,18 @@ func (c *Connector) dialLobby(kind string, j *join) (net.Conn, error) {
 // conn. A lobby session never mints (BotID stays empty, I-23) and is counted
 // under lobby:<kind> with no scaling target, so it never touches the customer
 // server's counts or down-scaler.
-func (c *Connector) startLobbySession(j *join, conn net.Conn, kind, pk string, exempt bool) (handedOver bool) {
+// epoch is the lobby's health epoch at route time (nil for the bot lobby).
+func (c *Connector) startLobbySession(j *join, conn net.Conn, kind, pk string, exempt bool, epoch *uint64) (handedOver bool) {
 	facts := SessionFacts{
 		ServerAddress:   "lobby:" + kind,
 		ResolvedHost:    j.resolvedHost,
 		BackendHostPort: conn.RemoteAddr().String(),
 		Began:           time.Now(),
 		CleanupMetrics:  true,
+		Lobby:           kind,
+		LobbyServerID:   j.serverID,
+		LobbyKey:        pk,
+		LobbyExempt:     exempt,
 	}
 	if j.clientAddr != nil {
 		facts.ClientAddr = j.clientAddr.String()
@@ -284,15 +312,82 @@ func (c *Connector) startLobbySession(j *join, conn net.Conn, kind, pk string, e
 	}
 	c.countActive(facts.ServerAddress, facts.BackendHostPort, nil, j.player)
 	s := newSession(facts, j.front, conn, j.clientAddr, j.player, nil)
+	if epoch != nil {
+		s.lobbyEpoch, s.lobbyEpochSet = *epoch, true
+	}
 	return c.runLobbySession(s)
 }
 
-// runLobbySession copies s until it ends or is handed over.
+// lobbyReached reports whether the session reached the game: a pause before
+// said so, or the lobby has sent the client lobbyReachedBytes.
+func (s *Session) lobbyReached() bool {
+	return s.Facts.LobbyReached || s.b2c.written.Load() >= lobbyReachedBytes
+}
+
+// runLobbySession copies a lobby session (a fresh or an adopted one) until it
+// ends or is handed over. A waiting-lobby session keeps its marker fresh while
+// it runs; at its end (not a handover) the marker gets its 30 s grace, and a
+// session that did not reach the game and is not exempt may write the failure
+// memory. Nothing is written for a bot-lobby session (N-9).
 func (c *Connector) runLobbySession(s *Session) (handedOver bool) {
-	if c.runCopyPhase(s) {
-		return true
+	f := s.Facts
+	waiting := f.Lobby == "waiting" && f.LobbyKey != "" && c.bot != nil && c.lobby != nil
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	if waiting {
+		wg.Go(func() { c.refreshWaitingMarker(f.LobbyServerID, f.LobbyKey, stop) })
 	}
-	c.uncountActive(s.Facts.ServerAddress, s.Facts.BackendHostPort, nil, s.playerInfo)
+	handedOver = c.runCopyPhase(s)
+	close(stop)
+	wg.Wait()
+	if handedOver {
+		return true // the adopter refreshes and ends it
+	}
+	c.uncountActive(f.ServerAddress, f.BackendHostPort, nil, s.playerInfo)
 	c.connectionsCond.Signal()
+	_ = s.Front.Close() // the client is gone before the session's end is judged
+	if waiting {
+		go c.endWaitingSession(s)
+	}
 	return false
+}
+
+// refreshWaitingMarker renews the waiting marker every waitingMarkerRefresh
+// until stop. A lost marker is written again (ruling R-3); no error ends the
+// session.
+func (c *Connector) refreshWaitingMarker(serverID, pk string, stop <-chan struct{}) {
+	t := time.NewTicker(waitingMarkerRefresh)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-c.ctx.Done():
+			return
+		case <-t.C:
+		}
+		if err := c.bot.store.RefreshLobbyKeys(c.ctx, serverID, pk, ""); errors.Is(err, botguard.ErrWaitingMarkerLost) {
+			_ = c.bot.store.PutWaitingMarker(c.ctx, serverID, pk, time.Now())
+		}
+	}
+}
+
+// endWaitingSession runs after a waiting-lobby session ended in this
+// process: the marker's grace, then the failure memory, written only when the
+// session did not reach the game, is not exempt, the lobby's next health check
+// passed, and (for a session routed here) the lobby did not go unhealthy since
+// the route (ruling M5).
+func (c *Connector) endWaitingSession(s *Session) {
+	f := s.Facts
+	_ = c.bot.store.EndLobbyKeys(context.WithoutCancel(c.ctx), f.LobbyServerID, f.LobbyKey, "")
+	if s.lobbyReached() || f.LobbyExempt {
+		return
+	}
+	healthy, epoch := c.lobby.health["waiting"].AfterNextCheck(c.ctx)
+	if !healthy || s.lobbyEpochSet && epoch != s.lobbyEpoch {
+		return
+	}
+	if c.bot.store.MarkLobbyFailed(context.WithoutCancel(c.ctx), f.LobbyServerID, f.LobbyKey) == nil {
+		c.lobby.m.FailWrites.WithLabelValues("waiting").Inc()
+	}
 }
