@@ -1,0 +1,18 @@
+[
+  { "addr": "1.2.3.4", "key": "1.2.3.4", "ok": true },
+  { "addr": "::ffff:1.2.3.4", "key": "1.2.3.4", "ok": true },
+  { "addr": "2001:db8:1:2:3:4:5:6", "key": "2001:db8:1:2::/64", "ok": true },
+  { "addr": "10.0.0.1", "key": "", "ok": false },
+  { "addr": "192.168.1.1", "key": "", "ok": false },
+  { "addr": "127.0.0.1", "key": "", "ok": false },
+  { "addr": "::1", "key": "", "ok": false },
+  { "addr": "fe80::1", "key": "", "ok": false },
+  { "addr": "169.254.1.1", "key": "", "ok": false },
+  { "addr": "::", "key": "", "ok": false },
+  { "addr": "0.0.0.0", "key": "", "ok": false },
+  { "addr": "fd00::1", "key": "", "ok": false },
+  { "addr": "172.16.0.1", "key": "", "ok": false },
+  { "addr": "100.64.0.1", "key": "100.64.0.1", "ok": true },
+  { "addr": "224.0.0.1", "key": "", "ok": false },
+  { "addr": "ff02::1", "key": "", "ok": false }
+]
