@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"sync"
 
+	"github.com/itzg/mc-router/lobby"
 	core "k8s.io/api/core/v1"
 )
 
@@ -67,5 +68,13 @@ func (l *Lobbies) forget(obj any) {
 		l.mu.Lock()
 		delete(l.addrs, kind)
 		l.mu.Unlock()
+	}
+}
+
+// target is lobby kind's health-check target; false while its Service is not found.
+func (l *Lobbies) target(kind string) func() (lobby.Target, bool) {
+	return func() (lobby.Target, bool) {
+		a, ok := l.Addr(kind)
+		return lobby.Target{JavaAddr: a}, ok
 	}
 }

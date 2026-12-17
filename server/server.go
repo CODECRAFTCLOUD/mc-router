@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/itzg/mc-router/botguard"
+	"github.com/itzg/mc-router/lobby"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 	"k8s.io/client-go/tools/cache"
@@ -31,17 +32,19 @@ type Server struct {
 }
 
 func NewServer(ctx context.Context, config *Config) (*Server, error) {
-	return newServer(ctx, config, false)
+	return newServer(ctx, config, false, prometheus.DefaultRegisterer)
 }
 
 // NewServerForHandover is NewServer for a process that takes over in a handover: it
 // starts the informers and the bot guard but binds nothing. Its listeners come from
 // the old process: UseInheritedListener for the game port, then Run, and ServeApi.
 func NewServerForHandover(ctx context.Context, config *Config) (*Server, error) {
-	return newServer(ctx, config, true)
+	return newServer(ctx, config, true, prometheus.DefaultRegisterer)
 }
 
-func newServer(ctx context.Context, config *Config, handover bool) (*Server, error) {
+// newServer builds the server; reg takes the bot guard's and the lobbies'
+// metrics (mc-router's /metrics serves the default registry, api_server.go).
+func newServer(ctx context.Context, config *Config, handover bool, reg prometheus.Registerer) (*Server, error) {
 	if config.DynamicProxyProtocol && (config.ReceiveProxyProtocol || config.UseProxyProtocol) {
 		return nil, fmt.Errorf("--dynamic-proxy-protocol cannot be combined with --receive-proxy-protocol or --use-proxy-protocol")
 	}
@@ -88,8 +91,7 @@ func newServer(ctx context.Context, config *Config, handover bool) (*Server, err
 		if err != nil {
 			return nil, err
 		}
-		// mc-router's /metrics serves the default registry (api_server.go)
-		botMetrics = botguard.NewMetrics(prometheus.DefaultRegisterer, "mc_router", false)
+		botMetrics = botguard.NewMetrics(reg, "mc_router", false)
 		botGuard = botguard.New(botguard.Config{Router: "mc-router", Node: config.NodeName,
 			Defaults: botguard.LegacySettings(config.BotJavaMitigation, false, config.BotK, config.BotFloor,
 				config.ConnectionRateLimit, config.ConnRateLimitPerIP)},
@@ -152,8 +154,19 @@ func newServer(ctx context.Context, config *Config, handover bool) (*Server, err
 	connector := NewConnector(ctx, routes, downscaler, metricsBuilder.BuildConnectorMetrics(), config.UseProxyProtocol, config.RecordLogins, autoScaleAllowDenyConfig, config.AutoScale.StatusResetsDownTimer)
 
 	connector.UseBackendDialTimeout(config.BackendDialTimeout)
+	var lobbies *Lobbies // nil: no lobby routing
 	if botGuard != nil {
 		connector.UseBotGuard(botGuard, botStore, botMetrics)
+		// Lobbies (uniz fork) need the store: their keys and switches live there.
+		// Every lobby stays off until the settings key turns it on.
+		lobbies = NewLobbies(config.LobbyWaitingService, config.LobbyBotService)
+		lobbyMetrics := lobby.NewMetrics(reg, "mc-router", "mc_router")
+		waiting := lobby.NewChecker("waiting", lobbyMetrics, lobbies.target("waiting"))
+		bot := lobby.NewChecker("bot", lobbyMetrics, lobbies.target("bot"))
+		go waiting.Run(ctx)
+		go bot.Run(ctx)
+		connector.UseLobbies(lobbies, lobbyMetrics, waiting, bot)
+		followLobbySwitches(botGuard, lobbyMetrics)
 	}
 	connector.UseAsleepMOTD(config.AutoScale.AsleepMOTD)
 	connector.UseLoadingMOTD(config.AutoScale.LoadingMOTD)
@@ -211,6 +224,7 @@ func newServer(ctx context.Context, config *Config, handover bool) (*Server, err
 		}
 		k8sWatcher.WithAutoScale(config.AutoScale.Up, config.AutoScale.Down)
 		k8sWatcher.WithNamespace(config.KubeNamespace)
+		k8sWatcher.WithLobbies(lobbies)
 		routeWatchers = append(routeWatchers, k8sWatcher)
 	} else if config.KubeConfig != "" {
 		k8sWatcher, err := NewK8sWatcherWithConfig(config.KubeConfig)
@@ -219,6 +233,7 @@ func newServer(ctx context.Context, config *Config, handover bool) (*Server, err
 		}
 		k8sWatcher.WithAutoScale(config.AutoScale.Up, config.AutoScale.Down)
 		k8sWatcher.WithNamespace(config.KubeNamespace)
+		k8sWatcher.WithLobbies(lobbies)
 		routeWatchers = append(routeWatchers, k8sWatcher)
 	}
 
@@ -427,5 +442,19 @@ func followGuardRates(g *botguard.Guard, l *connRateLimiter) {
 		}
 		logrus.WithField("perSecond", st.ConnRateLimit).WithField("perSecondPerIP", st.ConnRateLimitPerIP).
 			Info("Limiting new connections")
+	})
+}
+
+// followLobbySwitches keeps the lobby_switch gauges on the settings key's
+// switches, as a second settings subscriber (followGuardRates is the first).
+func followLobbySwitches(g *botguard.Guard, m *lobby.Metrics) {
+	g.OnSettings(func(st botguard.Settings) {
+		for name, on := range map[string]bool{"waiting": st.Lobby.JavaWaiting, "bot": st.Lobby.Bot} {
+			v := 0.0
+			if on {
+				v = 1
+			}
+			m.Switch.WithLabelValues(name).Set(v)
+		}
 	})
 }
