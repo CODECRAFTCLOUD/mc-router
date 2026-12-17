@@ -258,21 +258,11 @@ func run(cfg *Config) error {
 	} else {
 		logrus.Info("nethernet-router: no --redis-addr; sessions are in this replica's memory only")
 	}
-	routes := nethernet.NewRouteTable()
-	bot, err := newBotJoin(cfg, reg, routes)
+	rt, err := buildRouter(cfg, reg, metrics, udp, shared, tlsGet)
 	if err != nil {
 		return err
 	}
-	lobbies := &nethernet.LobbyTable{}
-	lobbyHooks, lobbyChecker := newLobbyHooks(reg, bot, lobbies)
-	relay, err := nethernet.NewRelay(udp[0], nethernet.NewMemoryRegistry(), shared, nethernet.RelayOptions{
-		UnboundTTL: cfg.UnboundTtl, IdleTimeout: cfg.IdleTimeout, HardReap: cfg.HardReap,
-		MaxSessions: cfg.MaxSessions, MaxSessionsPerServer: cfg.MaxSessionsPerServer,
-		MaxPerIPPerServer: cfg.MaxSessionsPerIpPerServer, Sockets: udp[1:], Metrics: metrics, Bot: bot, Lobby: lobbyHooks,
-	})
-	if err != nil {
-		return err
-	}
+	routes, bot, relay, server := rt.routes, rt.bot, rt.relay, rt.server
 	relayCtx, stopRelay := context.WithCancel(context.Background())
 	defer stopRelay()
 	go func() {
@@ -281,18 +271,8 @@ func run(cfg *Config) error {
 		}
 	}()
 
-	identity := nethernet.NewIdentityVerifier(cfg.IdentityJwksUrl, nil, nil)
-	if bot != nil {
-		identity.OnKeys = func(loaded bool) {
-			v := 0.0
-			if loaded {
-				v = 1
-			}
-			bot.Metrics.VerifyKeysLoaded.Set(v)
-		}
-	}
 	// Never awaited at shutdown: a fetch ignores cancellation for up to 10 s.
-	go refreshIdentity(ctx, identity)
+	go refreshIdentity(ctx, rt.identity)
 
 	kubeConfig, err := rest.InClusterConfig()
 	if err != nil {
@@ -305,16 +285,11 @@ func run(cfg *Config) error {
 	if bot != nil {
 		routes.SetTracker(bot.Guard)
 		go bot.Run(ctx)
-		go lobbyChecker.Run(ctx)
+		go rt.checker.Run(ctx)
 	}
-	if err := nethernet.WatchServices(ctx, kube, cfg.Namespace, routes, lobbies, cfg.LobbyWaitingService); err != nil {
+	if err := nethernet.WatchServices(ctx, kube, cfg.Namespace, routes, rt.lobbies, cfg.LobbyWaitingService); err != nil {
 		return err
 	}
-
-	opts := cfg.signalOptions()
-	opts.Routes, opts.Relay, opts.Waker = routes, relay, nethernet.NewAPIWaker(cfg.ApiUrl, cfg.ApiToken, nil)
-	opts.GetCertificate, opts.Identity, opts.Metrics, opts.Bot, opts.Lobby = tlsGet, identity, metrics, bot, lobbyHooks
-	server := nethernet.NewSignalServer(opts)
 
 	// In-flight signaling outlives ctx by up to shutdownGrace.
 	sigCtx, stopSignaling := context.WithCancel(context.Background())
@@ -345,6 +320,58 @@ func run(cfg *Config) error {
 		logrus.Warn("nethernet-router: grace period over; abandoning in-flight signaling")
 	}
 	return nil
+}
+
+// router is what run serves: the relay and the signal server with everything
+// they share, built in one place (buildRouter) so a test can drive the wiring.
+type router struct {
+	routes     *nethernet.RouteTable
+	lobbies    *nethernet.LobbyTable
+	bot        *nethernet.BotJoin // nil without --bot-store-addr
+	checker    *lobby.Checker     // the waiting lobby's; nil without a bot store
+	identity   *nethernet.IdentityVerifier
+	relayOpts  nethernet.RelayOptions
+	signalOpts nethernet.SignalOptions
+	relay      *nethernet.Relay
+	server     *nethernet.SignalServer
+}
+
+// buildRouter builds the relay on udp and the signal server, and wires bot-join
+// protection and the waiting lobby into both. It starts nothing.
+func buildRouter(cfg *Config, reg prometheus.Registerer, metrics *nethernet.Metrics, udp []*net.UDPConn,
+	shared nethernet.Registry, tlsGet func(*tls.ClientHelloInfo) (*tls.Certificate, error)) (*router, error) {
+	rt := &router{routes: nethernet.NewRouteTable(), lobbies: &nethernet.LobbyTable{}}
+	var err error
+	if rt.bot, err = newBotJoin(cfg, reg, rt.routes); err != nil {
+		return nil, err
+	}
+	hooks, checker := newLobbyHooks(reg, rt.bot, rt.lobbies)
+	rt.checker = checker
+	rt.relayOpts = nethernet.RelayOptions{
+		UnboundTTL: cfg.UnboundTtl, IdleTimeout: cfg.IdleTimeout, HardReap: cfg.HardReap,
+		MaxSessions: cfg.MaxSessions, MaxSessionsPerServer: cfg.MaxSessionsPerServer,
+		MaxPerIPPerServer: cfg.MaxSessionsPerIpPerServer, Sockets: udp[1:], Metrics: metrics, Bot: rt.bot, Lobby: hooks,
+	}
+	if rt.relay, err = nethernet.NewRelay(udp[0], nethernet.NewMemoryRegistry(), shared, rt.relayOpts); err != nil {
+		return nil, err
+	}
+	rt.identity = nethernet.NewIdentityVerifier(cfg.IdentityJwksUrl, nil, nil)
+	if rt.bot != nil {
+		bot := rt.bot
+		rt.identity.OnKeys = func(loaded bool) {
+			v := 0.0
+			if loaded {
+				v = 1
+			}
+			bot.Metrics.VerifyKeysLoaded.Set(v)
+		}
+	}
+	opts := cfg.signalOptions()
+	opts.Routes, opts.Relay, opts.Waker = rt.routes, rt.relay, nethernet.NewAPIWaker(cfg.ApiUrl, cfg.ApiToken, nil)
+	opts.GetCertificate, opts.Identity, opts.Metrics, opts.Bot, opts.Lobby = tlsGet, rt.identity, metrics, rt.bot, hooks
+	rt.signalOpts = opts
+	rt.server = nethernet.NewSignalServer(opts)
+	return rt, nil
 }
 
 // signalOptions carries the configuration into the signal server; run adds

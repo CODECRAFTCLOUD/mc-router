@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,12 +11,17 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,4 +386,79 @@ func TestNoLobbyWithoutBotStore(t *testing.T) {
 	families, err := reg.Gather()
 	require.NoError(t, err)
 	assert.Empty(t, families)
+}
+
+// Fix round 1, M-4: a real join through run's own wiring, with a settings key
+// that has no lobby object. The join comes on an annotated server's lobby
+// name: the lobby is off, so it is answered by the server itself as today,
+// and the lobby's "switch" fallback is counted, which only a signal server
+// with the lobby hooks can do. The relay carries the same hooks.
+func TestNethernetLobbyInertJoinThroughRunWiring(t *testing.T) {
+	mr := miniredis.RunT(t)
+	require.NoError(t, mr.Set("settings", `{"javaMitigation":false,"bedrockMitigation":false,"k":6,"floor":5}`))
+	c, err := parseConfig([]string{"--public-ip", "82.26.104.95", "--api-url", "http://127.0.0.1:1", "--api-token", "t",
+		"--bot-store-addr", mr.Addr(), "--node-name", "worker-1", "--identity-jwks-url", "http://127.0.0.1:1/keys"})
+	require.NoError(t, err)
+	reg := prometheus.NewRegistry()
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = udp.Close() })
+	rt, err := buildRouter(c, reg, nethernet.NewMetrics(reg), []*net.UDPConn{udp}, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, rt.signalOpts.Lobby, "the signal server has the lobby hooks")
+	assert.Same(t, rt.signalOpts.Lobby, rt.relayOpts.Lobby, "the relay has the same hooks")
+	assert.NotNil(t, rt.checker)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { rt.bot.Guard.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	<-rt.bot.Guard.SettingsLoaded()
+
+	answer, err := os.ReadFile("../../nethernet/testdata/answer-bds-1.26.52.3.sdp")
+	require.NoError(t, err)
+	offer, err := os.ReadFile("../../nethernet/testdata/offer-win-1.26.52.sdp")
+	require.NoError(t, err)
+	var posts atomic.Int32
+	bds := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		w.Header().Set("Content-Type", "application/sdp")
+		_, _ = w.Write(answer)
+	}))
+	t.Cleanup(bds.Close)
+	rt.routes.Upsert("game/mc-a", []string{"survival.uniz.host", "survival.lobby.uniz.host"}, nethernet.Backend{
+		ServerID: "65f0c0ffee", Addr: netip.MustParseAddrPort(bds.Listener.Addr().String()),
+		PodIPs: []netip.Addr{netip.MustParseAddr("10.0.0.3")}, LegacyPort: 30042,
+		WaitingLobby: "on", LobbyHost: "survival.lobby.uniz.host",
+	})
+
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go rt.server.ServeConn(ctx, conn, c.SignalPort)
+		}
+	}()
+	conn, err := net.Dial("tcp4", l.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	req, err := http.NewRequest(http.MethodPost, "http://survival.lobby.uniz.host/v1/join/1234567890", bytes.NewReader(offer))
+	require.NoError(t, err)
+	require.NoError(t, req.Write(conn))
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, string(body), "82.26.104.95 19132 typ host", "today's answer, rewritten")
+	assert.Equal(t, int32(1), posts.Load(), "the server's own BDS answered")
+	n, err := testutil.GatherAndCount(reg, "nethernet_lobby_routes_total")
+	require.NoError(t, err)
+	assert.Equal(t, 0, n, "no lobby route")
+	assert.Equal(t, 1.0, testutil.ToFloat64(rt.signalOpts.Lobby.Metrics.Fallbacks.WithLabelValues("waiting", "switch")))
 }
