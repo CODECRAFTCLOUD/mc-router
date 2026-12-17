@@ -874,7 +874,7 @@ func (g *Guard) poll(ctx context.Context) error {
 		if err != nil {
 			g.m.settingsMissing.Inc()
 			g.settings.Lobby = LobbySettings{} // an unreadable key turns every lobby off
-			logrus.WithError(err).Warn("botguard: unreadable settings key; keeping the last settings")
+			logrus.WithError(err).Warn("botguard: unreadable settings key; keeping the last settings, every lobby off")
 		} else {
 			g.settings = s
 		}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -117,7 +118,10 @@ func (s *Store) done(op string, err error) error {
 	now := time.Now().UnixNano()
 	if last := s.loggedAt.Load(); now-last >= int64(errorLogEvery) && s.loggedAt.CompareAndSwap(last, now) {
 		msg := "botguard: router state store unavailable; failing open"
-		if op == attackSeenRead {
+		switch {
+		case strings.HasPrefix(op, "lobby_"): // every lobby op fails closed to today's behaviour
+			msg = "botguard: router state store unavailable; no lobby route: today's behaviour"
+		case op == attackSeenRead:
 			msg = "botguard: router state store unavailable; failing closed: no known-good mint"
 		}
 		logrus.WithError(err).WithField("op", op).Warn(msg)

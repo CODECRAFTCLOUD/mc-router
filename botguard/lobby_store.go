@@ -3,6 +3,7 @@ package botguard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -21,6 +22,11 @@ import (
 func JavaPlayerKey(source, name string) string {
 	return "j:" + source + ":" + name[:min(len(name), maxRejoinName)]
 }
+
+// ErrWaitingMarkerLost is RefreshLobbyKeys' answer when the waiting marker is
+// gone (a store restart, or a refresh missed for 60 s): a refresh cannot
+// restore it, so the caller counts it and can write the marker again.
+var ErrWaitingMarkerLost = errors.New("botguard: the waiting marker is gone")
 
 // BedrockPlayerKey is a Bedrock player's key: the decimal XUID.
 func BedrockPlayerKey(xuid string) string { return "b:" + xuid }
@@ -75,14 +81,14 @@ func (s *Store) WaitingMarker(ctx context.Context, serverID, pk string) (bool, e
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	n, err := s.c.Exists(ctx, "lwm:"+serverID+":"+pk).Result()
-	return n > 0, s.done("waiting_marker", err)
+	return n > 0, s.done("lobby_waiting_marker", err)
 }
 
 // PutWaitingMarker writes the player's waiting marker (unix ms of the route)
 // for 60 s, pinned.
 func (s *Store) PutWaitingMarker(ctx context.Context, serverID, pk string, now time.Time) error {
 	key := "lwm:" + serverID + ":" + pk
-	return s.sticky(ctx, s.timeout, "waiting_marker_put", []string{key}, func(p redis.Pipeliner) {
+	return s.sticky(ctx, s.timeout, "lobby_waiting_marker_put", []string{key}, func(p redis.Pipeliner) {
 		p.Set(ctx, key, now.UnixMilli(), waitingMarkerTTL)
 	})
 }
@@ -95,7 +101,7 @@ func (s *Store) PutWaitingMarkerAndRecord(ctx context.Context, serverID, pk, xui
 		return err
 	}
 	keys := []string{"lwm:" + serverID + ":" + pk, "lx:" + xuid}
-	return s.sticky(ctx, s.timeout, "waiting_marker_put", keys, func(p redis.Pipeliner) {
+	return s.sticky(ctx, s.timeout, "lobby_waiting_marker_put", keys, func(p redis.Pipeliner) {
 		p.Set(ctx, keys[0], time.Now().UnixMilli(), waitingMarkerTTL)
 		p.Set(ctx, keys[1], rec, waitingMarkerTTL)
 	})
@@ -104,14 +110,22 @@ func (s *Store) PutWaitingMarkerAndRecord(ctx context.Context, serverID, pk, xui
 // RefreshLobbyKeys sets the waiting marker (and the XUID record when xuid is
 // not "") back to 60 s while the lobby session is open, every
 // WaitingMarkerRefresh. It re-sends STICK, because whether a later write keeps
-// the sticky flag is unproven.
+// the sticky flag is unproven. A marker that is already gone is not
+// re-created: the answer is ErrWaitingMarkerLost.
 func (s *Store) RefreshLobbyKeys(ctx context.Context, serverID, pk, xuid string) error {
 	keys := lobbyKeys(serverID, pk, xuid)
-	return s.sticky(ctx, s.timeout, "lobby_refresh", keys, func(p redis.Pipeliner) {
-		for _, k := range keys {
-			p.Expire(ctx, k, waitingMarkerTTL)
+	var marker *redis.BoolCmd
+	err := s.sticky(ctx, s.timeout, "lobby_refresh", keys, func(p redis.Pipeliner) {
+		for i, k := range keys {
+			if c := p.Expire(ctx, k, waitingMarkerTTL); i == 0 {
+				marker = c
+			}
 		}
 	})
+	if err == nil && !marker.Val() { // EXPIRE answers 0 for a missing key
+		return ErrWaitingMarkerLost
+	}
+	return err
 }
 
 // EndLobbyKeys lets the waiting marker (and the XUID record) expire 30 s after
@@ -142,7 +156,7 @@ func (s *Store) PutBotLobbyMarker(ctx context.Context, serverID, source, name st
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	key := "lbm:" + serverID + ":" + source + ":" + name[:min(len(name), maxRejoinName)]
-	return s.done("bot_lobby_marker", s.c.Set(ctx, key, now.UnixMilli(), botLobbyMarkerTTL).Err())
+	return s.done("lobby_bot_marker", s.c.Set(ctx, key, now.UnixMilli(), botLobbyMarkerTTL).Err())
 }
 
 // BotLobbySend counts one bot-lobby route of source in now's minute (INCR
@@ -157,7 +171,7 @@ func (s *Store) BotLobbySend(ctx context.Context, source string, now time.Time) 
 		p.Expire(ctx, key, botLobbyRateTTL)
 		return nil
 	})
-	if err = s.done("bot_lobby_rate", err); err != nil {
+	if err = s.done("lobby_bot_rate", err); err != nil {
 		return 0, err
 	}
 	return incr.Val(), nil

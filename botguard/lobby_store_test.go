@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/sirupsen/logrus"
 	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
@@ -224,4 +225,30 @@ func TestJavaPlayerKeyCutsName(t *testing.T) {
 	want := "j:" + lsrc + ":" + name[:16]
 	assert.Equal(t, want, key)
 	assert.Equal(t, byte(0xC3), key[len(key)-1], "cut inside a character, raw bytes kept")
+}
+
+// M-3: a refresh cannot restore a lost marker, so it says so; the caller counts it.
+func TestRefreshLobbyKeysLostMarkerIsAnError(t *testing.T) {
+	st, mr, m := newTestStore(t)
+	pk := JavaPlayerKey(lsrc, "Steve")
+	require.NoError(t, st.PutWaitingMarker(t.Context(), lsid, pk, time.Now()))
+	mr.FastForward(waitingMarkerTTL + time.Second)
+	err := st.RefreshLobbyKeys(t.Context(), lsid, pk, "")
+	assert.ErrorIs(t, err, ErrWaitingMarkerLost)
+	assert.False(t, mr.Exists("lwm:srv-1:"+pk))
+	assert.Equal(t, 0.0, testutil.ToFloat64(m.storeErrors.WithLabelValues("lobby_refresh")), "not a store outage")
+}
+
+// M-6: a lobby op falls back to today's behaviour; its log line must not say "failing open".
+func TestLobbyStoreErrorLogSaysToday(t *testing.T) {
+	hook := logrustest.NewGlobal()
+	t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+	st, mr, _ := newTestStore(t)
+	mr.SetError("LOADING")
+	_, err := st.LobbyLoop(t.Context(), lsid, JavaPlayerKey(lsrc, "Steve"))
+	require.Error(t, err)
+	require.NotEmpty(t, hook.AllEntries())
+	msg := hook.LastEntry().Message
+	assert.NotContains(t, msg, "failing open")
+	assert.Contains(t, msg, "today's behaviour")
 }

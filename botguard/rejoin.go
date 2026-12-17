@@ -105,7 +105,7 @@ func (s *Store) RejoinPassHeld(ctx context.Context, serverID, source string, now
 	if local.PassUntil > ms {
 		return true, nil
 	}
-	vs, err := s.mget(ctx, "rejoin_pass", []string{key})
+	vs, err := s.mget(ctx, "lobby_rejoin_pass", []string{key})
 	if err != nil {
 		return false, err
 	}
