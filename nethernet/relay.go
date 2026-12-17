@@ -98,10 +98,9 @@ type relaySession struct {
 	// lobbyReachedBytesBedrock here or on the replica it was adopted from.
 	toClient atomic.Int64
 	reached  atomic.Bool
-	// The waiting lobby's health epoch when the session bound here; not known
-	// for a session adopted from another replica. Guarded by Relay.mu.
-	bindEpoch  uint64
-	epochKnown bool
+	// The waiting lobby's health epoch, on this replica's checker, when the
+	// session first bound here (adopted or not). Guarded by Relay.mu.
+	bindEpoch uint64
 }
 
 // Relay forwards one public UDP port to many BDS pods. A client address binds
@@ -460,8 +459,8 @@ func (r *Relay) bind(via *net.UDPConn, client netip.AddrPort, pair string, s Ses
 		return nil, "dial_failed"
 	}
 	rs.upstream = up
-	if s.Lobby && r.opt.Lobby != nil && !adopted {
-		rs.bindEpoch, rs.epochKnown = r.opt.Lobby.Epoch(), true
+	if s.Lobby && r.opt.Lobby != nil {
+		rs.bindEpoch = r.opt.Lobby.Epoch()
 	}
 	rs.lastSeen.Store(r.since())
 	rs.client, rs.out = client, via
@@ -676,7 +675,7 @@ func (r *Relay) dropLocked(pair string, rs *relaySession) {
 	}
 	r.opt.Bot.mint(rs.s, bound, rs.created)
 	if bound && r.lobbyWork(rs) {
-		go r.endLobby(rs.s, rs.reached.Load(), rs.epochKnown, rs.bindEpoch)
+		go r.endLobby(pair, rs.s, rs.reached.Load(), rs.bindEpoch)
 	}
 	r.releaseIPLocked(rs)
 	if r.byClient[rs.client] == rs {
@@ -691,6 +690,24 @@ func (r *Relay) dropLocked(pair string, rs *relaySession) {
 	}
 	_ = rs.upstream.Close()
 	r.opt.Metrics.session(rs.s.ServerID, "bound", rs.s.Lobby, -1)
+}
+
+// reachedElsewhere reports whether the shared registry says the session reached
+// the game: another flow of the same pair, bound on another replica, carried
+// it there. A registry that cannot be read answers true, so no failure is
+// written on a guess; with no shared registry there is no elsewhere.
+func (r *Relay) reachedElsewhere(ctx context.Context, pair string) bool {
+	if r.shared == nil {
+		return false
+	}
+	sctx, cancel := context.WithTimeout(ctx, registryTimeout)
+	defer cancel()
+	s, ok, err := r.shared.GetSession(sctx, pair)
+	if err != nil {
+		r.sharedError("get session", err, logrus.DebugLevel)
+		return true
+	}
+	return ok && s.Reached
 }
 
 // lobbyWork reports whether rs is a lobby session this relay keeps keys for.
@@ -709,10 +726,10 @@ func (r *Relay) refreshLobby(ctx context.Context, s Session) {
 // endLobby runs when a lobby session bound here ends: its keys get their
 // grace, and a session that neither reached the game nor followed the lobby's
 // own transfer is a failure, judged on the next health check (ruling M5): only
-// a passing check with the epoch the session bound under (when known) writes
-// the failure memory. With the checker stopped (shutdown), the wait ends
-// unhealthy and nothing is written.
-func (r *Relay) endLobby(s Session, reached, epochKnown bool, bindEpoch uint64) {
+// a passing check with the epoch the session bound under here writes the
+// failure memory. With the checker stopped (shutdown), the wait ends unhealthy
+// and nothing is written.
+func (r *Relay) endLobby(pair string, s Session, reached bool, bindEpoch uint64) {
 	h, pk := r.opt.Lobby, botguard.BedrockPlayerKey(s.XUID)
 	ctx, cancel := context.WithTimeout(context.Background(), lobby.CheckEvery+2*lobby.CheckTimeout)
 	defer cancel()
@@ -721,7 +738,7 @@ func (r *Relay) endLobby(s Session, reached, epochKnown bool, bindEpoch uint64) 
 		return
 	}
 	healthy, epoch := h.AfterNextCheck(ctx)
-	if !healthy || epochKnown && epoch != bindEpoch {
+	if !healthy || epoch != bindEpoch || r.reachedElsewhere(ctx, pair) {
 		return
 	}
 	if h.Store.MarkLobbyFailed(context.Background(), s.ServerID, pk) == nil {
