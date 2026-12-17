@@ -1,6 +1,7 @@
 package nethernet
 
 import (
+	"context"
 	"net/netip"
 	"sync"
 
@@ -45,12 +46,16 @@ func (t *LobbyTable) set(b LobbyBackend, ok bool) {
 	t.mu.Unlock()
 }
 
-// LobbyHooks wire the Bedrock waiting lobby into the signal server; nil (no
-// router state store) is no lobby work at all, every join as today.
+// LobbyHooks wire the Bedrock waiting lobby into the signal server and the
+// relay; nil (no router state store) is no lobby work at all, every join and
+// session as today. The funcs are the waiting lobby's lobby.Checker.
 type LobbyHooks struct {
 	Store    *botguard.Store
 	Metrics  *lobby.Metrics
-	Settings func() botguard.LobbySettings // the settings key's lobby object, as last read
-	Table    *LobbyTable
-	Healthy  func() bool // the waiting lobby's health checker
+	Settings func() botguard.LobbySettings // the settings key's lobby object, as last read (signal server)
+	Table    *LobbyTable                   // signal server
+	Healthy  func() bool                   // signal server
+	// Epoch and AfterNextCheck judge a lobby session's end (relay, ruling M5).
+	Epoch          func() uint64
+	AfterNextCheck func(context.Context) (healthy bool, epoch uint64)
 }

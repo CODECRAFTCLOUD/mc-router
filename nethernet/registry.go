@@ -34,9 +34,13 @@ type Session struct {
 	// the player waits for (spec N-6); XUID is the verified player's. Exempt:
 	// a failure of this session is never written to the failure memory (it
 	// followed the lobby's own transfer, ruling M14).
-	Lobby  bool   `json:"lobby,omitempty"`
-	XUID   string `json:"xuid,omitempty"`
-	Exempt bool   `json:"exempt,omitempty"`
+	// Reached is set once the lobby sent the client lobbyReachedBytesBedrock,
+	// and published at once, so a replica that adopts the session later never
+	// reads its end as a failure.
+	Lobby   bool   `json:"lobby,omitempty"`
+	XUID    string `json:"xuid,omitempty"`
+	Reached bool   `json:"reached,omitempty"`
+	Exempt  bool   `json:"exempt,omitempty"`
 }
 
 // Registry maps an ICE ufrag pair ("serverUfrag:clientUfrag") to its Session

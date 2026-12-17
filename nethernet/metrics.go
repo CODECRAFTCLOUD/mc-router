@@ -13,7 +13,7 @@ type Metrics struct {
 	SignalingRequests *prometheus.CounterVec // transport (tls, http; "" when refused before a byte is read), result
 	TLSHandshakes     *prometheus.CounterVec // outcome
 	WakeHolds         *prometheus.CounterVec // outcome
-	Sessions          *prometheus.GaugeVec   // server, state (signaled, bound)
+	Sessions          *prometheus.GaugeVec   // server, state (signaled, bound), lobby (true, false)
 	UDPDropped        *prometheus.CounterVec // reason
 	RegistryErrors    prometheus.Counter
 	RegistryQueueFull prometheus.Counter
@@ -36,8 +36,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "nethernet_wake_holds_total", Help: "Signaling requests held for a wake, by outcome.",
 		}, []string{"outcome"}),
 		Sessions: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "nethernet_sessions", Help: "Relay sessions by server and state (signaled, bound).",
-		}, []string{"server", "state"}),
+			Name: "nethernet_sessions", Help: "Relay sessions by server, state (signaled, bound) and whether they go to the waiting lobby (lobby true, counted under the server the player waits for).",
+		}, []string{"server", "state", "lobby"}),
 		UDPDropped: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "nethernet_udp_dropped_total", Help: "UDP datagrams the relay dropped, by reason.",
 		}, []string{"reason"}),
@@ -85,9 +85,9 @@ func (m *Metrics) registryError() {
 	}
 }
 
-func (m *Metrics) session(server, state string, delta float64) {
+func (m *Metrics) session(server, state string, lobby bool, delta float64) {
 	if m != nil {
-		m.Sessions.WithLabelValues(server, state).Add(delta)
+		m.Sessions.WithLabelValues(server, state, strconv.FormatBool(lobby)).Add(delta)
 	}
 }
 
