@@ -1,0 +1,548 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	mrserver "github.com/alicebob/miniredis/v2/server"
+	"github.com/itzg/mc-router/botguard"
+	"github.com/itzg/mc-router/lobby"
+	"github.com/itzg/mc-router/mcproto"
+	"github.com/pires/go-proxyproto"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
+)
+
+const (
+	lobbyHost     = "mc.lobby.example.com"
+	waitingHi     = "waiting-lobby-says-hi"
+	botLobbyHi    = "bot-lobby-says-hi"
+	lobbyProtocol = 772 // 1.21.8: inside 766-774
+	wakeKickText  = "➜ กำลังเปิดเซิร์ฟ"
+	// every lobby on, every server (contract C2)
+	lobbiesOn = `{"lobby":{"javaWaiting":true,"bot":true,"javaMaxProtocol":774,"botRatePerMinute":6}}`
+)
+
+// fakeHealth stands in for a lobby's health checker. next is what the next
+// check after a session's end reports (AfterNextCheck).
+type fakeHealth struct {
+	healthy, next atomic.Bool
+	epoch         atomic.Uint64
+	checks        atomic.Int32 // AfterNextCheck calls
+}
+
+func (f *fakeHealth) Healthy() bool { return f.healthy.Load() }
+func (f *fakeHealth) Epoch() uint64 { return f.epoch.Load() }
+func (f *fakeHealth) AfterNextCheck(context.Context) (bool, uint64) {
+	f.checks.Add(1)
+	return f.next.Load(), f.epoch.Load()
+}
+
+// flipUnhealthy is a healthy-to-unhealthy transition, as the checker counts it.
+func (f *fakeHealth) flipUnhealthy() {
+	f.healthy.Store(false)
+	f.epoch.Add(1)
+}
+
+type lobbyArrival struct {
+	src  string // the PROXY header's source address
+	data []byte // the handshake and Login Start frames as received
+}
+
+// fakeLobby is a lobby Velocity: it reads the PROXY header, the handshake and
+// the Login Start, greets with a login Disconnect carrying greet, sends extra
+// bytes, waits on hold (when set), then closes.
+type fakeLobby struct {
+	ln       net.Listener
+	greet    string
+	extra    atomic.Int64
+	hold     chan struct{}
+	arrivals chan lobbyArrival
+	open     atomic.Int32 // connections not yet closed
+}
+
+func newFakeLobby(t *testing.T, greet string) *fakeLobby {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	f := &fakeLobby{ln: ln, greet: greet, arrivals: make(chan lobbyArrival, 16)}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			f.open.Add(1)
+			go f.serve(conn)
+		}
+	}()
+	return f
+}
+
+func (f *fakeLobby) addr() netip.AddrPort { return netip.MustParseAddrPort(f.ln.Addr().String()) }
+
+func (f *fakeLobby) serve(conn net.Conn) {
+	defer f.open.Add(-1)
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	pc := proxyproto.NewConn(conn)
+	var a lobbyArrival
+	if h := pc.ProxyHeader(); h != nil && h.SourceAddr != nil {
+		a.src = h.SourceAddr.(*net.TCPAddr).IP.String()
+	}
+	var rec bytes.Buffer
+	tee := io.TeeReader(pc, &rec)
+	for range 2 { // the handshake, the Login Start
+		if _, err := mcproto.ReadFrame(tee, conn.RemoteAddr()); err != nil {
+			break
+		}
+	}
+	a.data = rec.Bytes()
+	f.arrivals <- a
+	if len(a.data) == 0 {
+		return
+	}
+	_ = mcproto.WriteLoginDisconnect(pc, `{"text":"`+f.greet+`"}`)
+	if n := f.extra.Load(); n > 0 {
+		_, _ = pc.Write(make([]byte, n))
+	}
+	if f.hold != nil {
+		<-f.hold
+	}
+	_ = conn.(*net.TCPConn).CloseWrite()
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_, _ = io.Copy(io.Discard, pc)
+}
+
+// arrival waits for the lobby's next connection.
+func (f *fakeLobby) arrival(t *testing.T) lobbyArrival {
+	t.Helper()
+	select {
+	case a := <-f.arrivals:
+		return a
+	case <-time.After(3 * time.Second):
+		t.Fatal("the lobby got no connection")
+		return lobbyArrival{}
+	}
+}
+
+func (f *fakeLobby) assertNoArrival(t *testing.T) {
+	t.Helper()
+	select {
+	case a := <-f.arrivals:
+		t.Fatalf("the lobby got a connection: %q", a.data)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+type lobbyLabOpts struct {
+	bot        botLabOpts
+	annotation string // uniz.host/waitingLobby; "" means "on", "-" none
+	noWaker    bool   // the route has no waker (a maintenance lock)
+	settings   string // the settings key; "" means lobbiesOn
+}
+
+type lobbyLab struct {
+	*botLab
+	waiting, botLobby *fakeLobby
+	waitingH, botH    *fakeHealth
+	lm                *lobby.Metrics
+	lobbies           *Lobbies
+}
+
+// newLobbyLab is newBotLab with the server's lobby name routed, both lobby
+// Services found, both lobbies healthy and the settings key read.
+func newLobbyLab(t *testing.T, o lobbyLabOpts) *lobbyLab {
+	t.Helper()
+	l := &lobbyLab{botLab: newBotLab(t, o.bot)}
+	l.protocol = lobbyProtocol
+	waker := l.waker
+	if o.noWaker {
+		waker = nil
+	}
+	ann := o.annotation
+	switch ann {
+	case "":
+		ann = "on"
+	case "-":
+		ann = ""
+	}
+	for _, h := range []string{botHost, lobbyHost} {
+		l.routes.CreateMapping(h, l.backend, l.target, waker, nil, "", "")
+		l.routes.SetKnownGoodMint(h, o.bot.mint)
+		l.routes.SetLobby(h, ann, h == lobbyHost)
+	}
+
+	l.waiting, l.botLobby = newFakeLobby(t, waitingHi), newFakeLobby(t, botLobbyHi)
+	l.lobbies = NewLobbies("uniz-lobby-velocity", "uniz-lobby-bot-velocity")
+	l.setLobbyAddr("uniz-lobby-velocity", l.waiting.addr())
+	l.setLobbyAddr("uniz-lobby-bot-velocity", l.botLobby.addr())
+	l.waitingH, l.botH = &fakeHealth{}, &fakeHealth{}
+	l.waitingH.healthy.Store(true)
+	l.botH.healthy.Store(true)
+	l.lm = lobby.NewMetrics(l.reg, "mc-router", "mc_router")
+	l.c.UseLobbies(l.lobbies, l.lm, l.waitingH, l.botH)
+
+	settings := o.settings
+	if settings == "" {
+		settings = lobbiesOn
+	}
+	require.NoError(t, l.mr.Set("settings", settings))
+	require.NoError(t, l.guard.Reload(t.Context()))
+	return l
+}
+
+func (l *lobbyLab) setLobbyAddr(service string, a netip.AddrPort) {
+	svc := &v1.Service{}
+	svc.Name, svc.Namespace = service, "game"
+	svc.Spec.ClusterIP = a.Addr().String()
+	svc.Spec.Ports = []v1.ServicePort{{Name: "minecraft", Port: int32(a.Port())}}
+	l.lobbies.observe(svc)
+}
+
+// joinOn is one attempt as name on host; it returns what the client was told.
+func (l *lobbyLab) joinOn(t *testing.T, host string, intent mcproto.State, name string) string {
+	t.Helper()
+	old := l.host
+	l.host = host
+	conn := l.dialAs(t, botSrc, intent, name)
+	l.host = old
+	defer conn.Close()
+	return reply(conn)
+}
+
+func (l *lobbyLab) fallbacks(lobbyName, reason string) float64 {
+	return testutil.ToFloat64(l.lm.Fallbacks.WithLabelValues(lobbyName, reason))
+}
+
+func (l *lobbyLab) woken() bool {
+	select {
+	case <-l.woke:
+		return true
+	case <-time.After(time.Second):
+		return false
+	}
+}
+
+func pkOf(name string) string { return botguard.JavaPlayerKey(botSrc, name) }
+
+// lobbyKeys records every lobby key a command touches.
+func lobbyKeys(mr *miniredis.Miniredis) func() []string {
+	var mu sync.Mutex
+	var seen []string
+	mr.Server().SetPreHook(func(_ *mrserver.Peer, cmd string, args ...string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, a := range args {
+			for _, p := range []string{"lfm:", "llc:", "lwm:", "lbm:", "lbr:"} {
+				if strings.HasPrefix(a, p) {
+					seen = append(seen, cmd+" "+a)
+				}
+			}
+		}
+		return false
+	})
+	return func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), seen...) }
+}
+
+// failSetOf makes SET (and only SET) of keys with prefix answer an error.
+func failSetOf(mr *miniredis.Miniredis, prefix string) {
+	mr.Server().SetPreHook(func(p *mrserver.Peer, cmd string, args ...string) bool {
+		if strings.EqualFold(cmd, "SET") && len(args) > 0 && strings.HasPrefix(args[0], prefix) {
+			p.WriteError("ERR injected")
+			return true
+		}
+		return false
+	})
+}
+
+func TestChallengedSourceGoesToBotLobby(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{mitigation: true}})
+	l.guard.ForceAttackForTest(botID)
+
+	got := l.joinOn(t, botHost, intentJoin, "steve")
+	assert.Equal(t, botLobbyHi, got, "no kick text: the bot lobby answered")
+	a := l.botLobby.arrival(t)
+	assert.Equal(t, botSrc, a.src, "a PROXY header with the client's address")
+	assert.Equal(t, append(l.handshake(intentJoin), l.afterHandshake(intentJoin, "steve")...), a.data,
+		"the original handshake")
+	assert.True(t, l.mr.Exists("lbm:"+botID+":"+botSrc+":steve"))
+	assert.Equal(t, 1.0, l.challenges("bot_lobby"))
+	assert.Equal(t, 0.0, l.challenges("kicked"))
+	assert.Equal(t, 1.0, testutil.ToFloat64(l.lm.Routes.WithLabelValues("bot")))
+	assert.Equal(t, int32(0), l.dialed.Load(), "the customer's backend is never dialled")
+}
+
+// N-9: the bot lobby every time until a pass, unlike today's 5 s rejoin.
+func TestBotLobbyEveryTimeUntilPass(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{mitigation: true}})
+	l.guard.ForceAttackForTest(botID)
+
+	assert.Equal(t, botLobbyHi, l.joinOn(t, botHost, intentJoin, "steve"))
+	l.clk.advance(6 * time.Second)
+	assert.Equal(t, botLobbyHi, l.joinOn(t, botHost, intentJoin, "steve"), "6 s later: the bot lobby again")
+
+	pass, _ := json.Marshal(map[string]int64{"first": 1, "last": 1, "passUntil": l.clk.now().Add(10 * time.Minute).UnixMilli()})
+	require.NoError(t, l.mr.Set("rj:"+botID+":"+botSrc, string(pass)))
+	assert.Equal(t, backendHi, l.joinOn(t, botHost, intentJoin, "steve"), "a held pass reaches the server")
+	assert.Equal(t, 1.0, l.challenges("passed"))
+}
+
+func TestBotLobbyOffGivesTodaysChallenge(t *testing.T) {
+	cases := map[string]struct {
+		settings string
+		setup    func(l *lobbyLab)
+		reason   string
+		joins    int // the last one is checked
+	}{
+		"switch off":      {settings: `{"lobby":{"javaWaiting":true,"javaMaxProtocol":774,"botRatePerMinute":6}}`, reason: "switch", joins: 1},
+		"unhealthy":       {setup: func(l *lobbyLab) { l.botH.flipUnhealthy() }, reason: "health", joins: 1},
+		"rate limit":      {settings: `{"lobby":{"bot":true,"javaMaxProtocol":774,"botRatePerMinute":1}}`, reason: "rate_limit", joins: 2},
+		"lbm write fails": {setup: func(l *lobbyLab) { failSetOf(l.mr, "lbm:") }, reason: "store_error", joins: 1},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{mitigation: true}, settings: tc.settings})
+			if tc.setup != nil {
+				tc.setup(l)
+			}
+			l.guard.ForceAttackForTest(botID)
+			for i := 1; i < tc.joins; i++ {
+				assert.Equal(t, botLobbyHi, l.joinOn(t, botHost, intentJoin, fmt.Sprint("p", i)))
+			}
+			assertAttackKick(t, l.joinOn(t, botHost, intentJoin, "steve"))
+			assert.Equal(t, 1.0, l.challenges("kicked"))
+			assert.Equal(t, 1.0, l.fallbacks("bot", tc.reason))
+		})
+	}
+}
+
+// N-1: the waiting marker keeps a join out of the detector; it is not a pass.
+func TestWaitingMarkerSkipsTheDetector(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{mitigation: true, asleep: true},
+		settings: `{"lobby":{"javaWaiting":true,"javaMaxProtocol":774}}`})
+	require.NoError(t, l.mr.Set("lwm:"+botID+":"+pkOf("steve"), "1"))
+
+	l.joinOn(t, botHost, intentJoin, "steve")
+	assert.Equal(t, 0, testutil.CollectAndCount(l.m.JoinAttempts), "not counted")
+
+	l.guard.ForceAttackForTest(botID)
+	assertAttackKick(t, l.joinOn(t, botHost, intentJoin, "steve"))
+	assert.Equal(t, 0, testutil.CollectAndCount(l.m.JoinAttempts), "still not counted")
+}
+
+func TestAsleepArmedJoinGoesToWaitingLobbyAndWakes(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{asleep: true}})
+	l.routes.SetWakeConfig(botHost, "", []string{"steve"})
+
+	assert.Equal(t, waitingHi, l.joinOn(t, botHost, intentJoin, "steve"))
+	a := l.waiting.arrival(t)
+	assert.Equal(t, botSrc, a.src)
+	assert.Equal(t, append(l.handshake(intentJoin), l.afterHandshake(intentJoin, "steve")...), a.data)
+	assert.True(t, l.woken(), "the wake fired as today")
+	assert.True(t, l.mr.Exists("lwm:"+botID+":"+pkOf("steve")))
+	assert.True(t, l.mr.Exists("llc:"+botID+":"+pkOf("steve")))
+	assert.Equal(t, 1.0, testutil.ToFloat64(l.lm.Routes.WithLabelValues("waiting")))
+}
+
+func TestMaintenanceJoinGoesToWaitingLobbyWithoutWake(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{asleep: true}, annotation: "maintenance", noWaker: true})
+	assert.Equal(t, waitingHi, l.joinOn(t, botHost, intentJoin, "steve"))
+	l.waiting.arrival(t)
+	assert.False(t, l.woken())
+}
+
+// N-m5: a hand lock can sit on a running server.
+func TestAwakeBeatsMaintenance(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{annotation: "maintenance", noWaker: true})
+	assert.Equal(t, backendHi, l.joinOn(t, botHost, intentJoin, "steve"))
+	l.waiting.assertNoArrival(t)
+}
+
+// N-2: the lobby name goes to the waiting lobby even while the server is up.
+func TestLobbyNameNeverTakesAwakeShortcut(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{})
+	assert.Equal(t, waitingHi, l.joinOn(t, lobbyHost, intentJoin, "steve"))
+	l.waiting.arrival(t)
+	assert.Equal(t, int32(0), l.accepted.Load(), "the customer server got no session")
+	assert.Equal(t, 0, len(l.woke), "no wake")
+}
+
+// I-8: with the waiting lobby off, the lobby name is the server's own host.
+func TestLobbyNameFallsBackToOwnHost(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{asleep: true}, settings: `{"lobby":{"bot":true,"javaMaxProtocol":774,"botRatePerMinute":6}}`})
+	assert.Contains(t, l.joinOn(t, lobbyHost, intentJoin, "steve"), wakeKickText)
+	assert.True(t, l.woken())
+	l.waiting.assertNoArrival(t)
+}
+
+func TestWaitingLobbyFallbacks(t *testing.T) {
+	cases := map[string]struct {
+		o      lobbyLabOpts
+		setup  func(l *lobbyLab)
+		name   string
+		reason string
+	}{
+		"protocol 765":                   {setup: func(l *lobbyLab) { l.protocol = 765 }, reason: "version"},
+		"protocol above javaMaxProtocol": {setup: func(l *lobbyLab) { l.protocol = 775 }, reason: "version"},
+		"unhealthy":                      {setup: func(l *lobbyLab) { l.waitingH.flipUnhealthy() }, reason: "health"},
+		"untrusted source":               {o: lobbyLabOpts{bot: botLabOpts{untrusted: true}}, reason: "source"},
+		"empty name":                     {name: "-", reason: "name"},
+		"failure memory held": {setup: func(l *lobbyLab) {
+			require.NoError(t, l.mr.Set("lfm:"+botID+":"+pkOf("steve"), "1"))
+		}, reason: "failure_memory"},
+		"loop count above 6": {setup: func(l *lobbyLab) {
+			require.NoError(t, l.mr.Set("llc:"+botID+":"+pkOf("steve"), "6"))
+		}, reason: "loop_guard"},
+		"store closed": {setup: func(l *lobbyLab) {
+			l.store.SetTimeoutForTest(50 * time.Millisecond) // prod's is 20 ms; each call fails at its budget
+			l.mr.Close()
+		}, reason: "store_error"},
+		"lobby dial refused": {setup: func(l *lobbyLab) { l.setLobbyAddr("uniz-lobby-velocity", netip.MustParseAddrPort("127.0.0.1:1")) }, reason: "dial"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			tc.o.bot.asleep = true
+			l := newLobbyLab(t, tc.o)
+			if tc.setup != nil {
+				tc.setup(l)
+			}
+			player := "steve"
+			if tc.name == "-" {
+				player = ""
+			}
+			assert.Contains(t, l.joinOn(t, botHost, intentJoin, player), wakeKickText, "today's wake kick")
+			assert.True(t, l.woken(), "today's wake")
+			assert.Equal(t, 1.0, l.fallbacks("waiting", tc.reason))
+			assert.Equal(t, 0.0, testutil.ToFloat64(l.lm.Routes.WithLabelValues("waiting")))
+			l.waiting.assertNoArrival(t)
+		})
+	}
+}
+
+// I-12: the loop guard ends a ping-pong after the limit.
+func TestLoopGuardTripsAfterLimit(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{asleep: true}})
+	require.NoError(t, l.mr.Set("llc:"+botID+":"+pkOf("steve"), "5"))
+
+	assert.Equal(t, waitingHi, l.joinOn(t, botHost, intentJoin, "steve"), "the 6th route")
+	l.waiting.arrival(t)
+	assert.Contains(t, l.joinOn(t, botHost, intentJoin, "steve"), wakeKickText, "the 7th: today's")
+	assert.Equal(t, 1.0, l.fallbacks("waiting", "loop_guard"))
+}
+
+// Review focus 1: the loop count written, then the marker write fails.
+func TestWaitingLobbyMarkerWriteFailsGivesToday(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{asleep: true}})
+	failSetOf(l.mr, "lwm:")
+
+	assert.Contains(t, l.joinOn(t, botHost, intentJoin, "steve"), wakeKickText)
+	assert.Equal(t, 1.0, l.fallbacks("waiting", "store_error"))
+	assert.Eventually(t, func() bool { return l.waiting.open.Load() == 0 }, 2*time.Second, 10*time.Millisecond,
+		"no lobby connection left open")
+}
+
+// Review focus 2: two players behind one address.
+func TestLobbyKeysArePerPlayerNotPerSource(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{asleep: true}})
+	require.NoError(t, l.mr.Set("lfm:"+botID+":"+pkOf("alex"), "1"))
+
+	assert.Contains(t, l.joinOn(t, botHost, intentJoin, "alex"), wakeKickText, "alex failed before")
+	assert.Equal(t, waitingHi, l.joinOn(t, botHost, intentJoin, "steve"), "steve is not alex")
+}
+
+func TestStatusPingUntouched(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{})
+	before := l.mr.CommandCount()
+	assert.Equal(t, backendHi, l.joinOn(t, botHost, intentPing, ""))
+	assert.Equal(t, before, l.mr.CommandCount(), "no store call")
+	l.waiting.assertNoArrival(t)
+}
+
+func TestModdedServerWithoutAnnotationIsToday(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{asleep: true}, annotation: "-"})
+	keys := lobbyKeys(l.mr)
+	assert.Contains(t, l.joinOn(t, botHost, intentJoin, "steve"), wakeKickText)
+	assert.Empty(t, keys(), "no lobby key read or written")
+	assert.Equal(t, 0, testutil.CollectAndCount(l.lm.Fallbacks))
+}
+
+// Ruling R-4: a challenged join on an unannotated route (a CurseForge modpack)
+// still gets today's challenge, whatever the lobby switches say.
+func TestUnannotatedChallengedJoinKeepsTodaysChallenge(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{mitigation: true}, annotation: "-"})
+	l.guard.ForceAttackForTest(botID)
+	assertAttackKick(t, l.joinOn(t, botHost, intentJoin, "steve"))
+	l.botLobby.assertNoArrival(t)
+	assert.Equal(t, int32(0), l.dialed.Load())
+}
+
+// Ruling R-6: a challenged join on an annotated route costs the customer's
+// backend no dial, not even the lobby table's probe.
+func TestChallengedJoinOnAnnotatedRouteDialsNothing(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{mitigation: true},
+		settings: `{"lobby":{"javaWaiting":true,"javaMaxProtocol":774}}`})
+	l.guard.ForceAttackForTest(botID)
+	assertAttackKick(t, l.joinOn(t, botHost, intentJoin, "steve"))
+	assert.Equal(t, int32(0), l.dialed.Load())
+	assert.Equal(t, 1.0, l.fallbacks("bot", "switch"))
+}
+
+// Ruling R-4: the join switch handles every Route value.
+func TestJoinRouteEveryValue(t *testing.T) {
+	cases := []struct {
+		route lobby.Route
+		want  string // the client's reply; "" = left to today's code
+		cont  bool   // proceed with today's code
+	}{
+		{lobby.Today, "", true},
+		{lobby.Customer, "", true},
+		{lobby.Waiting, waitingHi, false},
+		{lobby.Bot, botLobbyHi, false},
+		{lobby.DenyKick, "คุณไม่มีสิทธิ์ปลุกเซิร์ฟนี้", false},
+		{lobby.Challenge, "⚔ เซิร์ฟนี้กำลังถูกโจมตีด้วยบอท", false},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprint(tc.route), func(t *testing.T) {
+			l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{mitigation: true}})
+			l.guard.ForceAttackForTest(botID)
+			client, front := tcpPair(t)
+			hs := append(l.handshake(intentJoin), l.afterHandshake(intentJoin, "steve")...)
+			j := &join{front: front, clientAddr: &net.TCPAddr{IP: net.ParseIP(botSrc), Port: 40000},
+				preRead: bytes.NewReader(hs), serverAddress: botHost, resolvedHost: botHost,
+				player: &PlayerInfo{Name: "steve"}, intent: intentJoin, protocol: lobbyProtocol,
+				serverID: botID, src: botSrc, srcOK: true, name: "steve", waker: l.waker,
+				scalingTarget: l.target, backendHostPort: l.backend, annotation: "on", hs: hs}
+			type result struct{ cont, handedOver bool }
+			done := make(chan result, 1)
+			go func() {
+				cont, ho := l.c.dispatch(j, tc.route, false)
+				done <- result{cont, ho}
+				_ = front.Close()
+			}()
+			got := reply(client)
+			r := <-done
+			assert.Equal(t, tc.cont, r.cont)
+			assert.False(t, r.handedOver)
+			if tc.want == "" {
+				assert.Empty(t, got)
+			} else {
+				assert.Contains(t, got, tc.want)
+			}
+		})
+	}
+}

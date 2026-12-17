@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -82,6 +83,8 @@ type botLab struct {
 	// host and protocol are what dialHandshake sends ("" and 0: botHost, 758).
 	host     string
 	protocol int
+	waker    WakerFunc     // the route's waker
+	target   ScalingTarget // the route's scaling target
 }
 
 // newBotLab runs a real PROXY-protocol listener in front of one routed server,
@@ -158,6 +161,7 @@ func newBotLab(t *testing.T, o botLabOpts) *botLab {
 	}
 	l.routes.CreateMapping(botHost, l.backend, target, waker, nil, "", "")
 	l.routes.SetKnownGoodMint(botHost, o.mint)
+	l.waker, l.target = waker, target
 
 	l.c = NewConnector(t.Context(), l.routes, nil, discardMetricsBuilder{}.BuildConnectorMetrics(), true, false, nil, false)
 	trusted := []string{"127.0.0.0/8"}
@@ -188,13 +192,47 @@ func (l *botLab) dial(t *testing.T, src string, intent mcproto.State) net.Conn {
 func (l *botLab) dialAs(t *testing.T, src string, intent mcproto.State, name string) net.Conn {
 	t.Helper()
 	conn := l.dialHandshake(t, src, intent)
+	_, err := conn.Write(l.afterHandshake(intent, name))
+	require.NoError(t, err)
+	return conn
+}
+
+// handshake is the handshake frame dialHandshake sends.
+func (l *botLab) handshake(intent mcproto.State) []byte {
+	host, protocol := l.host, l.protocol
+	if host == "" {
+		host = botHost
+	}
+	if protocol == 0 {
+		protocol = 758
+	}
+	var b bytes.Buffer
+	_ = writeTestPacket(&b, 0x00, func(w io.Writer) {
+		_ = mcproto.WriteVarInt(w, int32(protocol))
+		_ = mcproto.WriteString(w, host)
+		_, _ = w.Write([]byte{0x63, 0xdd})
+		_ = mcproto.WriteVarInt(w, int32(intent))
+	})
+	return b.Bytes()
+}
+
+// afterHandshake is what dialAs sends after the handshake: a Login Start as
+// name (and a zero UUID from 1.20.2 on) for intents 2 and 3, a status request
+// for intent 1.
+func (l *botLab) afterHandshake(intent mcproto.State, name string) []byte {
+	var b bytes.Buffer
 	switch intent {
 	case intentJoin, intentXfer:
-		require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) { _ = mcproto.WriteString(w, name) }))
+		_ = writeTestPacket(&b, 0x00, func(w io.Writer) {
+			_ = mcproto.WriteString(w, name)
+			if l.protocol >= int(mcproto.ProtocolVersion1_20_2) { // 1.20.2+ always sends the UUID
+				_, _ = w.Write(make([]byte, 16))
+			}
+		})
 	case intentPing:
-		require.NoError(t, writeTestPacket(conn, 0x00, nil))
+		_ = writeTestPacket(&b, 0x00, nil)
 	}
-	return conn
+	return b.Bytes()
 }
 
 // dialHandshake opens a connection from src (a PROXY header unless src is
@@ -209,19 +247,8 @@ func (l *botLab) dialHandshake(t *testing.T, src string, intent mcproto.State) n
 		_, err = fmt.Fprintf(conn, "PROXY TCP4 %s 10.0.0.1 40000 25565\r\n", src)
 		require.NoError(t, err)
 	}
-	host, protocol := l.host, l.protocol
-	if host == "" {
-		host = botHost
-	}
-	if protocol == 0 {
-		protocol = 758
-	}
-	require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) {
-		_ = mcproto.WriteVarInt(w, int32(protocol))
-		_ = mcproto.WriteString(w, host)
-		_, _ = w.Write([]byte{0x63, 0xdd})
-		_ = mcproto.WriteVarInt(w, int32(intent))
-	}))
+	_, err = conn.Write(l.handshake(intent))
+	require.NoError(t, err)
 	return conn
 }
 
@@ -375,7 +402,8 @@ func TestBotJoinUntrustedPublicPeerIsChallenged(t *testing.T) {
 	src, ok := l.c.botSource(conn, &net.TCPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 40000})
 	assert.Equal(t, "203.0.113.9", src, "keyed by the peer's own address")
 	assert.False(t, ok, "never known-good")
-	assert.False(t, l.c.bot.admit(t.Context(), conn, botID, src, "steve", ok, 758), "kicked")
+	require.Equal(t, challenged, l.c.bot.admit(t.Context(), botID, src, "steve", ok, false))
+	assert.False(t, l.c.bot.challenge(t.Context(), conn, botID, src, "steve", 758), "kicked")
 	assert.Equal(t, 1.0, l.challenges("kicked"))
 }
 

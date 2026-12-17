@@ -151,6 +151,7 @@ type Connector struct {
 	backendDialTimeout         time.Duration
 	connRateLimiter            *connRateLimiter
 	bot                        *botJoin // nil: bot-join protection off
+	lobby                      *lobbies // nil: no lobby routing (lobbyjoin.go)
 
 	// zero-drop handover (uniz fork), guarded by sessMu
 	sessMu            sync.Mutex
@@ -251,6 +252,28 @@ func (c *Connector) createProxyProtoPolicy() proxyproto.ConnPolicyFunc {
 		logrus.WithField("upstream", upstream).Debug("IP is not in trusted proxies, discarding PROXY header")
 		return proxyproto.IGNORE, nil
 	}
+}
+
+// proxyHeaderTo is the PROXY v2 header a backend dial sends for clientAddr,
+// with our end of the client's connection as the destination.
+func proxyHeaderTo(frontendConn net.Conn, clientAddr net.Addr) (*proxyproto.Header, error) {
+	// Determine transport protocol for the PROXY header by "analyzing" the frontend connection's address
+	transportProtocol := proxyproto.TCPv4
+	ourHostIpPart, _, err := net.SplitHostPort(frontendConn.LocalAddr().String())
+	if err != nil {
+		return nil, err
+	}
+	ourFrontendIp := net.ParseIP(ourHostIpPart)
+	if ourFrontendIp.To4() == nil {
+		transportProtocol = proxyproto.TCPv6
+	}
+	return &proxyproto.Header{
+		Version:           2,
+		Command:           proxyproto.PROXY,
+		TransportProtocol: transportProtocol,
+		SourceAddr:        clientAddr,
+		DestinationAddr:   frontendConn.LocalAddr(), // our end of the client's connection
+	}, nil
 }
 
 func frontendProxyHeader(conn net.Conn) *proxyproto.Header {
@@ -701,9 +724,11 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 	}()
 
 	// bot-join protection (uniz fork): count the join attempt and, under an
-	// attack, challenge it before any probe, dial or wake. Status pings skip it.
+	// attack, challenge it before any probe, dial or wake; the lobby table
+	// (lobbyjoin.go) then picks a lobby or today's code. Status pings skip it.
 	var botID, botSrc string
 	var botSrcOK bool
+	var awake *bool // the lobby table's probe answer, when it ran one
 	if c.bot != nil && isJoinIntent(nextState) {
 		if botID, _ = c.routes.GetBotGuardInfo(resolvedHost); botID != "" {
 			botSrc, botSrcOK = c.botSource(frontendConn, clientAddr)
@@ -712,9 +737,15 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 			if playerInfo != nil {
 				name = playerInfo.Name
 			}
-			if !c.bot.admit(c.ctx, frontendConn, botID, botSrc, name, botSrcOK, clientProtocol) {
-				return
+			j := &join{front: frontendConn, clientAddr: clientAddr, preRead: preReadContent,
+				serverAddress: serverAddress, resolvedHost: resolvedHost, player: playerInfo, intent: nextState,
+				protocol: clientProtocol, serverID: botID, src: botSrc, srcOK: botSrcOK, name: name,
+				waker: waker, scalingTarget: scalingTarget, backendHostPort: backendHostPort}
+			var proceed bool
+			if proceed, handedOver, awake = c.guardJoin(j); !proceed {
+				return handedOver
 			}
+			preReadContent = j.preRead
 		}
 	}
 
@@ -723,10 +754,13 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 		// The kick MUST fire only when the dial genuinely fails (asleep) — gating
 		// on "waker != nil" (true even when the server is awake) would loop-kick a
 		// live server (rejoin → kicked → rejoin …).
-		if probeConn, perr := net.DialTimeout("tcp", backendHostPort, c.backendDialTimeout); perr == nil {
+		if awake == nil {
+			up := c.probe(backendHostPort)
+			awake = &up
+		}
+		if *awake {
 			// Backend already reachable (awake) → fall through to the existing
 			// wake+dial+pump below; a live server is never kicked.
-			_ = probeConn.Close()
 		} else {
 			// Backend unreachable (asleep): gate WAKING on the per-server allowlist,
 			// fire the wake in the BACKGROUND (the k8s waker blocks up to waitTimeout,
@@ -738,25 +772,8 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 				_ = mcproto.WriteLoginDisconnect(frontendConn, kickJSON(kickDeny, clientProtocol))
 				return
 			}
-			// The down-scaler is nil whenever --auto-scale-down is off (our prod
-			// case: the API owns idle-sleep), so guard it like every other call
-			// site does — an unguarded Cancel here panicked the whole router on
-			// every wake login.
-			if c.downScaler != nil && scalingTarget != nil {
-				c.downScaler.Cancel(scalingTarget)
-			}
 			logrus.WithField("serverAddress", serverAddress).Info("Waking backend; kicking player to rejoin")
-			// Mark the wake in progress so concurrent status pings serve the
-			// loading MOTD (they check isWakeInProgress). Decrement when the
-			// background waker returns (on reachability or waitTimeout). The
-			// waker decrements ~as the backend becomes reachable, i.e. exactly
-			// when an awake rejoin can proceed, so any hold this causes for a
-			// concurrent awake login is sub-second.
-			c.wakingServers.Increment(serverAddress)
-			go func() {
-				defer c.wakingServers.Decrement(serverAddress)
-				_, _ = waker(c.ctx)
-			}()
+			c.fireWake(serverAddress, scalingTarget, waker)
 			_ = mcproto.WriteLoginDisconnect(frontendConn, wakeMessageJSON(c.routes.GetWakeMessage(resolvedHost), clientProtocol))
 			return
 		}
@@ -954,29 +971,13 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 	// PROXY protocol implementation
 	var header *proxyproto.Header
 	if c.sendProxyProto {
-
-		// Determine transport protocol for the PROXY header by "analyzing" the frontend connection's address
-		transportProtocol := proxyproto.TCPv4
-		ourHostIpPart, _, err := net.SplitHostPort(frontendConn.LocalAddr().String())
-		if err != nil {
+		if header, err = proxyHeaderTo(frontendConn, clientAddr); err != nil {
 			logrus.
 				WithError(err).
 				WithField("localAddr", frontendConn.LocalAddr()).
 				Error("Failed to extract host part of our address")
 			_ = backendConn.Close()
 			return
-		}
-		ourFrontendIp := net.ParseIP(ourHostIpPart)
-		if ourFrontendIp.To4() == nil {
-			transportProtocol = proxyproto.TCPv6
-		}
-
-		header = &proxyproto.Header{
-			Version:           2,
-			Command:           proxyproto.PROXY,
-			TransportProtocol: transportProtocol,
-			SourceAddr:        clientAddr,
-			DestinationAddr:   frontendConn.LocalAddr(), // our end of the client's connection
 		}
 	} else if c.dynamicProxyProto {
 		header = frontendProxyHeader(frontendConn)
@@ -1168,6 +1169,40 @@ func (c *Connector) playerAllowedToWake(serverAddress string, playerInfo *Player
 		return false
 	}
 	return c.autoScaleUpAllowDenyConfig.ServerAllowsPlayer(serverAddress, playerInfo)
+}
+
+// probe reports whether the backend accepts a TCP connection within
+// backendDialTimeout (wake-ux: awake, else asleep).
+func (c *Connector) probe(backendHostPort string) bool {
+	conn, err := net.DialTimeout("tcp", backendHostPort, c.backendDialTimeout)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// fireWake starts waker in the background, as the wake kick does: the k8s
+// waker blocks up to its wait timeout, longer than a client's login timeout.
+func (c *Connector) fireWake(serverAddress string, scalingTarget ScalingTarget, waker WakerFunc) {
+	// The down-scaler is nil whenever --auto-scale-down is off (our prod
+	// case: the API owns idle-sleep), so guard it like every other call
+	// site does — an unguarded Cancel here panicked the whole router on
+	// every wake login.
+	if c.downScaler != nil && scalingTarget != nil {
+		c.downScaler.Cancel(scalingTarget)
+	}
+	// Mark the wake in progress so concurrent status pings serve the
+	// loading MOTD (they check isWakeInProgress). Decrement when the
+	// background waker returns (on reachability or waitTimeout). The
+	// waker decrements ~as the backend becomes reachable, i.e. exactly
+	// when an awake rejoin can proceed, so any hold this causes for a
+	// concurrent awake login is sub-second.
+	c.wakingServers.Increment(serverAddress)
+	go func() {
+		defer c.wakingServers.Decrement(serverAddress)
+		_, _ = waker(c.ctx)
+	}()
 }
 
 func (c *Connector) isWakeInProgress(serverAddress string) bool {

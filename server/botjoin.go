@@ -66,32 +66,61 @@ func trustedProxyHeader(h *proxyproto.Header) bool {
 	return h != nil && !h.Command.IsLocal() && h.SourceAddr != nil
 }
 
-// admit counts one join attempt and, while the server is under attack and its
-// profile filters (Guard.Filtering: the profile's mitigation, not paused), runs
-// the rejoin challenge for an unknown source; name
-// is the Login Start name ("" when it has none), which the wait is kept per;
-// protocol picks the form of the kick (kickBot, style.go).
-// It returns false after kicking. Any store error lets the attempt through.
-// Each challenged attempt is counted in bot_challenge_total by its result.
-func (b *botJoin) admit(ctx context.Context, conn net.Conn, serverID, src, name string, srcOK bool, protocol int) bool {
+// verdict is the bot guard's answer for one join attempt.
+type verdict int
+
+const (
+	admitted   verdict = iota
+	challenged         // an unknown source while the server is under attack and filtered
+)
+
+// admit counts one join attempt (unless exempt: the player holds a waiting
+// marker, N-1) and returns challenged for an unknown source while the server is
+// under attack and its profile filters (Guard.Filtering: the profile's
+// mitigation, not paused). A known-good source or a held rejoin pass (rj:, the
+// challenge's or the API's bot-lobby pass) is admitted. It never kicks and
+// never runs the challenge: the caller routes a challenged join to the bot
+// lobby or to challenge. Any store error admits, counted in
+// bot_challenge_total as store_error; a held pass is counted as passed.
+// name is the Login Start name; the challenge, not admit, waits per name.
+func (b *botJoin) admit(ctx context.Context, serverID, src, name string, srcOK, exempt bool) verdict {
 	var known bool
 	var err error
 	if srcOK {
 		known, err = b.store.KnownGood(ctx, src)
 	}
-	b.guard.Attempt(serverID, src, known)
-	if known || !b.guard.Filtering(serverID) || !b.guard.UnderAttack(serverID) || !challengeable(src, srcOK) {
-		return true
+	if !exempt {
+		b.guard.Attempt(serverID, src, known)
 	}
-	result := "store_error" // a known-good lookup error lets the attempt through
-	if err == nil {
-		switch pass, err := b.store.Rejoin(ctx, serverID, src, name, b.now()); {
-		case err != nil:
-		case pass:
-			result = "passed"
-		default:
-			result = "kicked"
+	if known || !b.guard.Filtering(serverID) || !b.guard.UnderAttack(serverID) || !challengeable(src, srcOK) {
+		return admitted
+	}
+	if err == nil { // a known-good lookup error lets the attempt through
+		var pass bool
+		if pass, err = b.store.RejoinPassHeld(ctx, serverID, src, b.now()); err == nil && !pass {
+			return challenged
 		}
+	}
+	result := "passed"
+	if err != nil {
+		result = "store_error"
+	}
+	b.m.BotChallenge.WithLabelValues(serverID, result).Inc()
+	return admitted
+}
+
+// challenge runs today's rejoin challenge on a challenged join: the wait is per
+// Login Start name ("" when it has none: the source's); protocol picks the
+// form of the kick (kickBot, style.go). It returns true when the attempt
+// passed, or the store failed (counted as store_error), and false after
+// kicking. Each call is counted in bot_challenge_total by its result.
+func (b *botJoin) challenge(ctx context.Context, conn net.Conn, serverID, src, name string, protocol int) bool {
+	result := "kicked"
+	switch pass, err := b.store.Rejoin(ctx, serverID, src, name, b.now()); {
+	case err != nil:
+		result = "store_error"
+	case pass:
+		result = "passed"
 	}
 	b.m.BotChallenge.WithLabelValues(serverID, result).Inc()
 	if result != "kicked" {
