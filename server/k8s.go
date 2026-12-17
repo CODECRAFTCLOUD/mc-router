@@ -43,6 +43,12 @@ const (
 	// AnnotationKnownGoodMint (uniz fork): "true" on the Services of funded
 	// servers, whose long sessions mint known-good sources.
 	AnnotationKnownGoodMint = "uniz.host/knownGoodMint"
+	// AnnotationWaitingLobby (uniz fork): "on" or "maintenance" on the Service of
+	// a server whose joins may go to the waiting lobby; any other value is absent.
+	AnnotationWaitingLobby = "uniz.host/waitingLobby"
+	// AnnotationLobbyHost (uniz fork): the server's lobby name
+	// (<slug>.lobby.uniz.host), one more host of the same route.
+	AnnotationLobbyHost = "uniz.host/lobbyHost"
 )
 
 // K8sWatcher is a RouteFinder that can find routes from kubernetes services.
@@ -58,6 +64,13 @@ type K8sWatcher struct {
 	routesHandler RoutesHandler
 	clientset     *kubernetes.Clientset
 	synced        []cache.InformerSynced
+	lobbies       *Lobbies // nil: no lobby Services are looked for
+}
+
+// WithLobbies makes the Service informer also keep l's lobby Services.
+func (w *K8sWatcher) WithLobbies(l *Lobbies) *K8sWatcher {
+	w.lobbies = l
+	return w
 }
 
 // HasSynced reports whether the informers' first lists have been delivered.
@@ -218,6 +231,9 @@ func (w *K8sWatcher) handleDeleteStatefulSet() func(obj any) {
 
 // oldObj and newObj are expected to be *v1.Service
 func (w *K8sWatcher) handleUpdate(oldObj any, newObj any) {
+	if w.lobbies != nil {
+		w.lobbies.observe(newObj)
+	}
 	newServices := w.extractRoutableServices(newObj)
 
 	// Build a set of new service names for quick lookup
@@ -245,6 +261,7 @@ func (w *K8sWatcher) handleUpdate(oldObj any, newObj any) {
 			w.routesHandler.UpdateMapping(newRS.externalServiceName, newRS.containerEndpoint, newRS.scalingTarget, newRS.autoScaleUp, newRS.autoScaleDown, newRS.autoScaleAsleepMOTD, newRS.autoScaleLoadingMOTD)
 			w.routesHandler.SetWakeConfig(newRS.externalServiceName, newRS.wakeMessage, newRS.wakeAllowlist)
 			w.routesHandler.SetKnownGoodMint(newRS.externalServiceName, newRS.knownGoodMint)
+			w.routesHandler.SetLobby(newRS.externalServiceName, newRS.waitingLobby, newRS.lobbyName)
 		} else {
 			w.routesHandler.SetDefaultRoute(newRS.containerEndpoint, newRS.scalingTarget, newRS.autoScaleUp, newRS.autoScaleDown, newRS.autoScaleAsleepMOTD, newRS.autoScaleLoadingMOTD)
 		}
@@ -254,6 +271,9 @@ func (w *K8sWatcher) handleUpdate(oldObj any, newObj any) {
 
 // obj is expected to be a *v1.Service
 func (w *K8sWatcher) handleDelete(obj any) {
+	if w.lobbies != nil {
+		w.lobbies.forget(obj)
+	}
 	routableServices := w.extractRoutableServices(obj)
 	for _, routableService := range routableServices {
 		if routableService != nil {
@@ -270,6 +290,9 @@ func (w *K8sWatcher) handleDelete(obj any) {
 
 // obj is expected to be a *v1.Service
 func (w *K8sWatcher) handleAdd(obj any) {
+	if w.lobbies != nil {
+		w.lobbies.observe(obj)
+	}
 	routableServices := w.extractRoutableServices(obj)
 	for _, routableService := range routableServices {
 		if routableService != nil {
@@ -279,6 +302,7 @@ func (w *K8sWatcher) handleAdd(obj any) {
 				w.routesHandler.CreateMapping(routableService.externalServiceName, routableService.containerEndpoint, routableService.scalingTarget, routableService.autoScaleUp, routableService.autoScaleDown, routableService.autoScaleAsleepMOTD, routableService.autoScaleLoadingMOTD)
 				w.routesHandler.SetWakeConfig(routableService.externalServiceName, routableService.wakeMessage, routableService.wakeAllowlist)
 				w.routesHandler.SetKnownGoodMint(routableService.externalServiceName, routableService.knownGoodMint)
+				w.routesHandler.SetLobby(routableService.externalServiceName, routableService.waitingLobby, routableService.lobbyName)
 			} else {
 				w.routesHandler.SetDefaultRoute(routableService.containerEndpoint, routableService.scalingTarget, routableService.autoScaleUp, routableService.autoScaleDown, routableService.autoScaleAsleepMOTD, routableService.autoScaleLoadingMOTD)
 			}
@@ -300,6 +324,8 @@ type routableService struct {
 	wakeMessage          string
 	wakeAllowlist        []string
 	knownGoodMint        bool
+	waitingLobby         string // "on" | "maintenance" | ""
+	lobbyName            bool   // this host is the server's lobby name
 }
 
 func (r *routableService) String() string {
@@ -319,6 +345,13 @@ func (w *K8sWatcher) extractRoutableServices(obj any) []*routableService {
 		serviceNames := SplitExternalHosts(externalServiceName)
 		for _, serviceName := range serviceNames {
 			routableServices = append(routableServices, w.buildDetails(service, serviceName))
+		}
+		// the lobby name is one more host of the same route, so it gets the
+		// wake config, the mint flag and the MOTDs like every other host
+		if lobbyHost := strings.TrimSpace(service.Annotations[AnnotationLobbyHost]); lobbyHost != "" {
+			rs := w.buildDetails(service, lobbyHost)
+			rs.lobbyName = true
+			routableServices = append(routableServices, rs)
 		}
 		return routableServices
 	} else if _, exists := service.Annotations[AnnotationDefaultServer]; exists {
@@ -410,6 +443,9 @@ func (w *K8sWatcher) buildDetails(service *core.Service, externalServiceName str
 		wakeMessage:          wakeMessage,
 		wakeAllowlist:        wakeAllowlist,
 		knownGoodMint:        service.Annotations[AnnotationKnownGoodMint] == "true",
+	}
+	if v := service.Annotations[AnnotationWaitingLobby]; v == "on" || v == "maintenance" {
+		rs.waitingLobby = v
 	}
 	return rs
 }

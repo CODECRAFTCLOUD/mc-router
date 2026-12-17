@@ -74,6 +74,10 @@ func (m *MockedRoutesHandler) SetKnownGoodMint(serverAddress string, mint bool) 
 	// no-op, like SetWakeConfig: the mint flag is covered on the real routesImpl.
 }
 
+func (m *MockedRoutesHandler) SetLobby(serverAddress, waitingLobby string, lobbyName bool) {
+	// no-op, like SetWakeConfig: the lobby fields are covered on the real routesImpl.
+}
+
 func (m *MockedRoutesHandler) SetMOTDComponents(serverAddress string, asleepComponent string, loadingComponent string) {
 	// no-op, like SetWakeConfig: the components are covered on the real routesImpl.
 }
@@ -598,4 +602,86 @@ func TestK8s_motdAnnotations(t *testing.T) {
 	watcher.handleAdd(&svc)
 
 	routesHandler.AssertCalled(t, "CreateMapping", "mc.example.com", "10.0.0.5:25565", NewK8sScalingTarget("default", "mc-example"), mock.Anything, mock.Anything, "Server is sleeping", "Server is starting")
+}
+
+// lobbySvc is a mc-<id> Service with the given annotations, ClusterIP 10.0.0.5.
+func lobbySvc(t *testing.T, name string, ann map[string]string) *v1.Service {
+	t.Helper()
+	s := &v1.Service{}
+	s.Name, s.Namespace, s.Annotations = name, "game", ann
+	s.Spec.ClusterIP = "10.0.0.5"
+	return s
+}
+
+func TestLobbyHostIsAnExtraRouteOfTheSameService(t *testing.T) {
+	routes := NewRoutes(t.Context())
+	w := &K8sWatcher{routesHandler: routes, mappings: map[string]string{}}
+	w.handleAdd(lobbySvc(t, "mc-abc", map[string]string{
+		AnnotationExternalServerName:   "a.uniz.host",
+		AnnotationLobbyHost:            "a.lobby.uniz.host",
+		AnnotationWaitingLobby:         "on",
+		AnnotationAutoScaleUp:          "true",
+		AnnotationAutoScaleUpAllowList: "Steve",
+	}))
+
+	assert.Len(t, routes.GetMappings(), 2)
+	b1, _, st1, w1, _ := routes.FindBackendForServerAddress(t.Context(), "a.uniz.host")
+	b2, _, st2, w2, _ := routes.FindBackendForServerAddress(t.Context(), "a.lobby.uniz.host")
+	assert.Equal(t, b1, b2, "the same backend")
+	require.NotNil(t, st2)
+	assert.Equal(t, st1.ScalingKey(), st2.ScalingKey(), "the same scaling target")
+	assert.NotNil(t, w1)
+	assert.NotNil(t, w2, "the lobby name wakes like the server's own host")
+
+	id, ann, lobbyName := routes.GetLobbyInfo("a.lobby.uniz.host")
+	assert.Equal(t, []any{"abc", "on", true}, []any{id, ann, lobbyName})
+	id, ann, lobbyName = routes.GetLobbyInfo("a.uniz.host")
+	assert.Equal(t, []any{"abc", "on", false}, []any{id, ann, lobbyName})
+	// without the allowlist a lobby name would let anyone wake and bill the server
+	assert.Equal(t, []string{"Steve"}, routes.GetWakeAllowlist("a.lobby.uniz.host"))
+	sid, _ := routes.GetBotGuardInfo("a.lobby.uniz.host")
+	assert.Equal(t, "abc", sid, "the same bot-guard server")
+}
+
+func TestLobbyHostRemovedWithAnnotation(t *testing.T) {
+	routes := NewRoutes(t.Context())
+	w := &K8sWatcher{routesHandler: routes, mappings: map[string]string{}}
+	with := lobbySvc(t, "mc-abc", map[string]string{
+		AnnotationExternalServerName: "a.uniz.host",
+		AnnotationLobbyHost:          "a.lobby.uniz.host",
+		AnnotationWaitingLobby:       "on",
+	})
+	without := lobbySvc(t, "mc-abc", map[string]string{
+		AnnotationExternalServerName: "a.uniz.host",
+		AnnotationWaitingLobby:       "on",
+	})
+	w.handleAdd(with)
+	require.True(t, routes.HasRoute("a.lobby.uniz.host"))
+
+	w.handleUpdate(with, without)
+	assert.False(t, routes.HasRoute("a.lobby.uniz.host"), "the lobby name's route is gone")
+	assert.True(t, routes.HasRoute("a.uniz.host"), "the server's own host stays")
+	_, ann, _ := routes.GetLobbyInfo("a.uniz.host")
+	assert.Equal(t, "on", ann)
+}
+
+func TestWaitingLobbyAnnotationValues(t *testing.T) {
+	for value, want := range map[string]string{
+		"on": "on", "maintenance": "maintenance", "yes": "", "ON": "", "": "",
+	} {
+		routes := NewRoutes(t.Context())
+		w := &K8sWatcher{routesHandler: routes, mappings: map[string]string{}}
+		ann := map[string]string{AnnotationExternalServerName: "a.uniz.host"}
+		if value != "" {
+			ann[AnnotationWaitingLobby] = value
+		}
+		w.handleAdd(lobbySvc(t, "mc-abc", ann))
+		_, got, _ := routes.GetLobbyInfo("a.uniz.host")
+		assert.Equal(t, want, got, "value %q", value)
+
+		// an update keeps the value too (UpdateMapping rebuilds the mapping)
+		w.handleUpdate(lobbySvc(t, "mc-abc", ann), lobbySvc(t, "mc-abc", ann))
+		_, got, _ = routes.GetLobbyInfo("a.uniz.host")
+		assert.Equal(t, want, got, "value %q after an update", value)
+	}
 }

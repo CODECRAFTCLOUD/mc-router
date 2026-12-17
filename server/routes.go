@@ -41,6 +41,10 @@ type RoutesHandler interface {
 	// sources (uniz fork; the uniz.host/knownGoodMint annotation), out of band
 	// from CreateMapping like SetWakeConfig.
 	SetKnownGoodMint(serverAddress string, mint bool)
+	// SetLobby sets the route's uniz.host/waitingLobby value ("on" |
+	// "maintenance" | "") and whether this host is the server's lobby name
+	// (uniz fork), out of band from CreateMapping like SetWakeConfig.
+	SetLobby(serverAddress, waitingLobby string, lobbyName bool)
 	// SetMOTDComponents attaches the JSON component forms of the asleep and
 	// loading MOTDs (uniz fork), out of band from CreateMapping like SetWakeConfig.
 	SetMOTDComponents(serverAddress string, asleepComponent string, loadingComponent string)
@@ -88,6 +92,10 @@ type IRoutes interface {
 	// none: the default route, or a target other than a k8s Service mc-<id>) and
 	// whether its sessions mint known-good sources.
 	GetBotGuardInfo(serverAddress string) (serverID string, mint bool)
+	// GetLobbyInfo returns, for the host routing resolved, the server id, the
+	// route's uniz.host/waitingLobby value and whether the host is the server's
+	// lobby name; a host with no mapping answers "", "", false.
+	GetLobbyInfo(resolvedHost string) (serverID, waitingLobby string, lobbyName bool)
 	SetCountdownDeadline(serverAddress string, deadline time.Time)
 	SimplifySRV(srvEnabled bool)
 	// BulkRegister registers a set of static mappings, attaching the scaler's waker/sleeper pair. nil-safe: a nil scaler registers without autoscaling.
@@ -134,6 +142,10 @@ type mapping struct {
 	// <ns>:mc-<id>, and whether its sessions mint known-good sources.
 	serverID string
 	mint     bool
+	// lobbies (uniz fork): uniz.host/waitingLobby, and whether this host is
+	// the server's lobby name (uniz.host/lobbyHost).
+	waitingLobby string
+	lobbyName    bool
 }
 
 type routesImpl struct {
@@ -406,6 +418,24 @@ func (r *routesImpl) SetKnownGoodMint(serverAddress string, mint bool) {
 		m.mint = mint
 		r.mappings[serverAddress] = m
 	}
+}
+
+func (r *routesImpl) SetLobby(serverAddress, waitingLobby string, lobbyName bool) {
+	r.Lock()
+	defer r.Unlock()
+	serverAddress = strings.ToLower(serverAddress)
+	if m, ok := r.mappings[serverAddress]; ok {
+		m.waitingLobby, m.lobbyName = waitingLobby, lobbyName
+		r.mappings[serverAddress] = m
+	}
+}
+
+// GetLobbyInfo looks up a mapping only, like GetBotGuardInfo.
+func (r *routesImpl) GetLobbyInfo(resolvedHost string) (string, string, bool) {
+	r.RLock()
+	defer r.RUnlock()
+	m := r.mappings[resolvedHost]
+	return m.serverID, m.waitingLobby, m.lobbyName
 }
 
 // GetBotGuardInfo looks up a mapping only, by the host routing resolved: the

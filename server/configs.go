@@ -84,4 +84,9 @@ type Config struct {
 	BotK              float64 `default:"6" usage:"Bot-join detector k (standard deviations above the baseline), used until the store's settings key is read"`
 	BotFloor          int     `default:"5" usage:"Bot-join detector floor (distinct unknown sources a second), used until the store's settings key is read"`
 	BotJavaMitigation bool    `default:"false" usage:"Challenge unknown joins to a server under a bot-join attack, until the store's settings key is read"`
+
+	// Lobbies (uniz fork): the lobby Services, found by name in the watched
+	// namespace; used only with --bot-store-addr.
+	LobbyWaitingService string `default:"uniz-lobby-velocity" usage:"Name of the waiting lobby's Service (port minecraft); used only with --bot-store-addr"`
+	LobbyBotService     string `default:"uniz-lobby-bot-velocity" usage:"Name of the bot lobby's Service (port minecraft); used only with --bot-store-addr"`
 }

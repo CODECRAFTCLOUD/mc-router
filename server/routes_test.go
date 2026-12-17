@@ -467,6 +467,15 @@ func (m *MockRoutes) SetKnownGoodMint(serverAddress string, mint bool) {
 	m.MethodCalled("SetKnownGoodMint", serverAddress, mint)
 }
 
+func (m *MockRoutes) SetLobby(serverAddress, waitingLobby string, lobbyName bool) {
+	m.MethodCalled("SetLobby", serverAddress, waitingLobby, lobbyName)
+}
+
+func (m *MockRoutes) GetLobbyInfo(resolvedHost string) (string, string, bool) {
+	args := m.MethodCalled("GetLobbyInfo", resolvedHost)
+	return args.String(0), args.String(1), args.Bool(2)
+}
+
 func (m *MockRoutes) GetBotGuardInfo(serverAddress string) (string, bool) {
 	args := m.MethodCalled("GetBotGuardInfo", serverAddress)
 	return args.String(0), args.Bool(1)
