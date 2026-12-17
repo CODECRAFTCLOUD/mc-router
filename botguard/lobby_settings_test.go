@@ -194,3 +194,20 @@ func TestGuardGarbageLobbyKeepsEveryOtherField(t *testing.T) {
 	f.g.poll(t.Context())
 	assert.Equal(t, today, f.g.Settings())
 }
+
+// A second OnSettings subscriber (batch B's lobby_switch) must not replace the
+// first (followGuardRates): both fire, on registration and after a change.
+func TestOnSettingsKeepsEverySubscriber(t *testing.T) {
+	f, mr := newGuard(t)
+	var first, second []Settings
+	f.g.OnSettings(func(s Settings) { first = append(first, s) })
+	f.g.OnSettings(func(s Settings) { second = append(second, s) })
+	require.Len(t, first, 1)
+	require.Len(t, second, 1, "registering replays the settings to the new subscriber")
+	require.NoError(t, mr.Set("settings", lobbyOn))
+	f.g.poll(t.Context())
+	require.Len(t, first, 2, "the first subscriber still fires")
+	require.Len(t, second, 2)
+	assert.True(t, first[1].Lobby.Bot)
+	assert.True(t, second[1].Lobby.Bot)
+}

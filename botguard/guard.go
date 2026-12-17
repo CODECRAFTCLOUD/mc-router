@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -140,8 +141,8 @@ type Guard struct {
 
 	savesStopped atomic.Bool // SaveNow ran for a handover: Run's periodic saves stop
 
-	onSettings func(Settings) // under mu
-	notifyMu   sync.Mutex     // one onSettings call at a time, so polls that overlap deliver in order
+	onSettings []func(Settings) // under mu
+	notifyMu   sync.Mutex       // one onSettings call at a time, so polls that overlap deliver in order
 }
 
 // New panics when cfg.Node is empty: every replica would then share one state
@@ -390,29 +391,31 @@ func (g *Guard) attackSeenSince(serverID string, began time.Time) bool {
 		!sv.det.since.IsZero() && !sv.det.since.Before(began)
 }
 
-// OnSettings sets fn and calls it once with the settings as they are now, then
-// after each poll that changes them. Under notifyMu, so a poll that ends during
-// the registration delivers after it, never before with an older value after.
+// OnSettings adds fn to the subscribers and calls it once with the settings as
+// they are now; every subscriber is called after each poll that changes them.
+// Under notifyMu, so a poll that ends during the registration delivers after
+// it, never before with an older value after. A nil fn is ignored.
 func (g *Guard) OnSettings(fn func(Settings)) {
+	if fn == nil {
+		return
+	}
 	g.notifyMu.Lock()
 	defer g.notifyMu.Unlock()
 	g.mu.Lock()
-	g.onSettings = fn
+	g.onSettings = append(g.onSettings, fn)
 	s := g.settings
 	g.mu.Unlock()
-	if fn != nil {
-		fn(s)
-	}
+	fn(s)
 }
 
-// notifySettings calls onSettings with the settings as they are now.
+// notifySettings calls every subscriber with the settings as they are now.
 func (g *Guard) notifySettings() {
 	g.notifyMu.Lock()
 	defer g.notifyMu.Unlock()
 	g.mu.Lock()
-	fn, s := g.onSettings, g.settings
+	fns, s := slices.Clone(g.onSettings), g.settings
 	g.mu.Unlock()
-	if fn != nil {
+	for _, fn := range fns {
 		fn(s)
 	}
 }
