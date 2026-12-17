@@ -4,11 +4,12 @@ package lobby
 type Route int
 
 const (
-	Today    Route = iota // today's behaviour, unchanged
-	Customer              // the customer server (today's route)
-	Waiting               // the waiting lobby
-	Bot                   // the bot lobby
-	DenyKick              // today's wake-allowlist deny kick
+	Today     Route = iota // today's behaviour, unchanged, for a join the guard admitted
+	Customer               // the customer server (today's route)
+	Waiting                // the waiting lobby
+	Bot                    // the bot lobby; a failed lobby condition falls back to Challenge, never Today
+	DenyKick               // today's wake-allowlist deny kick
+	Challenge              // today's rejoin challenge: a join the guard challenged that no lobby takes
 )
 
 // The values of the Service annotation uniz.host/waitingLobby.
@@ -30,16 +31,20 @@ type JavaJoin struct {
 // DecideJava is the spec's Java table (§Where a join goes), first match wins.
 // It picks the destination only: the router then checks the lobby conditions
 // (switch, version, health, source, memory, loop, store), and a failed one
-// means Today (a lobby name then routes as the server's own host, I-8). wake
-// is whether the router fires today's wake.
+// means today's behaviour: Challenge for a Bot route, Today for a Waiting one
+// (a lobby name then routes as the server's own host, I-8). A challenged join
+// never comes out as Today. wake is whether the router fires today's wake.
 func DecideJava(j JavaJoin) (r Route, wake bool) {
 	switch {
 	case j.Annotation != annotationOn && j.Annotation != annotationMaintenance:
+		if j.Challenge { // today's behaviour for a challenged join is the challenge
+			return Challenge, false
+		}
 		return Today, false
 	case j.Challenge:
 		return Bot, false
-	case j.LobbyName: // a wake only as on the server's own host (N-2)
-		return Waiting, j.WakerArmed && !j.Awake && j.WakeAllowed
+	case j.LobbyName: // a wake only as on the server's own host (N-2): never under maintenance
+		return Waiting, j.WakerArmed && !j.Awake && j.WakeAllowed && j.Annotation != annotationMaintenance
 	case j.Awake: // awake beats maintenance (N-m5)
 		return Customer, false
 	case j.Annotation == annotationMaintenance:
