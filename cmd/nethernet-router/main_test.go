@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -17,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	"github.com/itzg/mc-router/botguard"
+	"github.com/itzg/mc-router/nethernet"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -330,4 +334,49 @@ func TestConfigIgnoresBotKAndFloorWithoutStore(t *testing.T) {
 	_, err := parseConfig([]string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t",
 		"--bot-k", "NaN", "--bot-floor", "0"})
 	assert.NoError(t, err)
+}
+
+// A store whose settings key has no lobby object (the API before part 1, or
+// after a rollback) leaves the waiting lobby off: its switch gauge reads 0,
+// the health gauge is exported at 0, and the join path sees the lobby off,
+// so a held join keeps today's 503 (nethernet's TestBedrockLobbyFallbacks
+// "switch" case drives that join end to end).
+func TestNethernetLobbyInertWithoutSettings(t *testing.T) {
+	mr := miniredis.RunT(t)
+	require.NoError(t, mr.Set("settings", `{"javaMitigation":false,"bedrockMitigation":false,"k":6,"floor":5}`))
+	c, err := parseConfig([]string{"--public-ip", "82.26.104.95", "--api-url", "http://api", "--api-token", "t",
+		"--bot-store-addr", mr.Addr(), "--node-name", "worker-1"})
+	require.NoError(t, err)
+	reg := prometheus.NewRegistry()
+	bot, err := newBotJoin(c, reg, nethernet.NewRouteTable())
+	require.NoError(t, err)
+	hooks, checker := newLobbyHooks(reg, bot, &nethernet.LobbyTable{})
+	require.NotNil(t, hooks)
+	require.NotNil(t, checker)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { bot.Guard.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	<-bot.Guard.SettingsLoaded()
+
+	assert.Equal(t, 0.0, testutil.ToFloat64(hooks.Metrics.Switch.WithLabelValues("waiting")))
+	assert.Equal(t, 0.0, testutil.ToFloat64(hooks.Metrics.Healthy.WithLabelValues("waiting")))
+	n, err := testutil.GatherAndCount(reg, "lobby_healthy", "nethernet_lobby_switch")
+	require.NoError(t, err)
+	assert.Equal(t, 2, n, "both exported")
+	on, reason := hooks.Settings().On(botguard.LobbyBedrockWaiting, "65f0c0ffee")
+	assert.False(t, on)
+	assert.Equal(t, "switch", reason)
+	assert.False(t, hooks.Healthy(), "no lobby Service: never healthy")
+}
+
+func TestNoLobbyWithoutBotStore(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	hooks, checker := newLobbyHooks(reg, nil, &nethernet.LobbyTable{})
+	assert.Nil(t, hooks)
+	assert.Nil(t, checker)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	assert.Empty(t, families)
 }

@@ -22,6 +22,7 @@ type Metrics struct {
 	VerifyShadow      *prometheus.CounterVec // result (ok, refused, unavailable), bound
 	IdentityRefusals  *prometheus.CounterVec // reason (refusal* in identity.go)
 	AsleepCards       *prometheus.CounterVec // source (query, remembered, none)
+	CardProtocols     *prometheus.CounterVec // above_geyser (true, false, unknown)
 }
 
 func NewMetrics(reg prometheus.Registerer) *Metrics {
@@ -68,8 +69,12 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "nethernet_asleep_cards_total",
 			Help: "Asleep cards the router answered itself, by where protocol and version came from: query (the client's own), remembered (this server's last BDS card on this pod), none (both left out).",
 		}, []string{"source"}),
+		CardProtocols: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "nethernet_card_protocol_requests_total",
+			Help: "Server-list GETs with a valid ?protocol=, by whether it is above the newest protocol the lobby's Geyser supports (unknown while settings carry none), for the Geyser update alert.",
+		}, []string{"above_geyser"}),
 	}
-	reg.MustRegister(m.SignalingRequests, m.TLSHandshakes, m.WakeHolds, m.Sessions, m.UDPDropped, m.RegistryErrors, m.RegistryQueueFull, m.LookupsDropped, m.AnswerRetries, m.VerifyShadow, m.IdentityRefusals, m.AsleepCards)
+	reg.MustRegister(m.CardProtocols, m.SignalingRequests, m.TLSHandshakes, m.WakeHolds, m.Sessions, m.UDPDropped, m.RegistryErrors, m.RegistryQueueFull, m.LookupsDropped, m.AnswerRetries, m.VerifyShadow, m.IdentityRefusals, m.AsleepCards)
 	return m
 }
 
@@ -142,5 +147,11 @@ func (m *Metrics) answerRetry(outcome string) {
 func (m *Metrics) asleepCard(source string) {
 	if m != nil {
 		m.AsleepCards.WithLabelValues(source).Inc()
+	}
+}
+
+func (m *Metrics) cardProtocol(above string) {
+	if m != nil {
+		m.CardProtocols.WithLabelValues(above).Inc()
 	}
 }

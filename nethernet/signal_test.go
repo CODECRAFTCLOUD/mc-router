@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/itzg/mc-router/botguard"
 	"github.com/pires/go-proxyproto"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -1794,4 +1795,41 @@ func TestFreshNetworkIDIsAPositiveDecimalUint63(t *testing.T) {
 		seen[id] = true
 	}
 	assert.Greater(t, len(seen), 990, "random, not a counter or a constant")
+}
+
+// cardProtocolGETs sends server-list GETs with each query and checks that
+// every card is today's.
+func cardProtocolGETs(t *testing.T, addr string, queries ...string) {
+	t.Helper()
+	for _, q := range queries {
+		resp, body := sigDo(t, addr, sigReq{method: http.MethodGet, uri: "/v1/join" + q})
+		require.NotNil(t, resp, q)
+		assert.Equal(t, http.StatusOK, resp.StatusCode, q)
+		assert.Equal(t, `{"name":"awake card"}`, body, "today's card for %q", q)
+	}
+}
+
+func cardProtocolCount(m *Metrics, above string) float64 {
+	return testutil.ToFloat64(m.CardProtocols.WithLabelValues(above))
+}
+
+// Spec "Geyser updates": GETs whose protocol is above Geyser's newest are
+// counted for the alert; the card is never changed.
+func TestCardCountsProtocolAboveGeyser(t *testing.T) {
+	f := newLobbyFixture(t, false)
+	f.settings.Store(&botguard.LobbySettings{GeyserNewestProtocol: 900})
+	addr := f.serve(t, 19132)
+	cardProtocolGETs(t, addr, "?protocol=899&version=1.26.70", "?protocol=901&version=1.26.80", "?version=1.26.70", "?protocol=abc")
+	assert.Equal(t, 1.0, cardProtocolCount(f.metrics, "false"))
+	assert.Equal(t, 1.0, cardProtocolCount(f.metrics, "true"))
+	assert.Equal(t, 2, testutil.CollectAndCount(f.metrics.CardProtocols), "nothing else")
+}
+
+// R6-m8: with Geyser's newest protocol unknown (0), a GET counts as unknown.
+func TestCardCountsUnknownWithoutGeyserNewest(t *testing.T) {
+	f := newLobbyFixture(t, false)
+	addr := f.serve(t, 19132)
+	cardProtocolGETs(t, addr, "?protocol=899", "?protocol=901")
+	assert.Equal(t, 2.0, cardProtocolCount(f.metrics, "unknown"))
+	assert.Equal(t, 1, testutil.CollectAndCount(f.metrics.CardProtocols))
 }

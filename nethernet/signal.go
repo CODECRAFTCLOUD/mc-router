@@ -553,6 +553,7 @@ func (s *SignalServer) ready(ctx context.Context, b Backend) bool {
 // card forwards the server-list request to an awake server, or answers the
 // asleep card itself. It never wakes anything.
 func (j *join) card(ctx context.Context, req *http.Request, b Backend) {
+	j.s.countCardProtocol(req)
 	if j.s.ready(ctx, b) {
 		resp, body, err := j.s.forward(ctx, b, req, "", nil)
 		if err != nil {
@@ -594,6 +595,28 @@ func (j *join) card(ctx context.Context, req *http.Request, b Backend) {
 // holdTimeout is wake's outcome when the API answered woken or booting and the
 // server was not ready when the hold ended.
 const holdTimeout = "timeout"
+
+// countCardProtocol counts a server-list GET whose ?protocol= is valid by
+// whether it is above Geyser's newest supported protocol, for the Geyser
+// update alert only: no protocol is kept per join (R5-m2).
+func (s *SignalServer) countCardProtocol(req *http.Request) {
+	v := queryCardVersion(req.URL.Query())
+	if v.Protocol == nil || *v.Protocol < 0 {
+		return
+	}
+	newest := 0
+	if s.o.Lobby != nil {
+		newest = s.o.Lobby.Settings().GeyserNewestProtocol
+	}
+	switch {
+	case newest == 0:
+		s.o.Metrics.cardProtocol("unknown")
+	case *v.Protocol > newest:
+		s.o.Metrics.cardProtocol("true")
+	default:
+		s.o.Metrics.cardProtocol("false")
+	}
+}
 
 // wake verifies the player, wakes the server through the API and holds the
 // join until the server is ready, all within WakeHold of the accept. When it

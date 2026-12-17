@@ -22,6 +22,7 @@ import (
 
 	"github.com/itzg/go-flagsfiller"
 	"github.com/itzg/mc-router/botguard"
+	"github.com/itzg/mc-router/lobby"
 	"github.com/itzg/mc-router/nethernet"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -262,10 +263,12 @@ func run(cfg *Config) error {
 	if err != nil {
 		return err
 	}
+	lobbies := &nethernet.LobbyTable{}
+	lobbyHooks, lobbyChecker := newLobbyHooks(reg, bot, lobbies)
 	relay, err := nethernet.NewRelay(udp[0], nethernet.NewMemoryRegistry(), shared, nethernet.RelayOptions{
 		UnboundTTL: cfg.UnboundTtl, IdleTimeout: cfg.IdleTimeout, HardReap: cfg.HardReap,
 		MaxSessions: cfg.MaxSessions, MaxSessionsPerServer: cfg.MaxSessionsPerServer,
-		MaxPerIPPerServer: cfg.MaxSessionsPerIpPerServer, Sockets: udp[1:], Metrics: metrics, Bot: bot,
+		MaxPerIPPerServer: cfg.MaxSessionsPerIpPerServer, Sockets: udp[1:], Metrics: metrics, Bot: bot, Lobby: lobbyHooks,
 	})
 	if err != nil {
 		return err
@@ -302,15 +305,15 @@ func run(cfg *Config) error {
 	if bot != nil {
 		routes.SetTracker(bot.Guard)
 		go bot.Run(ctx)
+		go lobbyChecker.Run(ctx)
 	}
-	lobbies := &nethernet.LobbyTable{}
 	if err := nethernet.WatchServices(ctx, kube, cfg.Namespace, routes, lobbies, cfg.LobbyWaitingService); err != nil {
 		return err
 	}
 
 	opts := cfg.signalOptions()
 	opts.Routes, opts.Relay, opts.Waker = routes, relay, nethernet.NewAPIWaker(cfg.ApiUrl, cfg.ApiToken, nil)
-	opts.GetCertificate, opts.Identity, opts.Metrics, opts.Bot = tlsGet, identity, metrics, bot
+	opts.GetCertificate, opts.Identity, opts.Metrics, opts.Bot, opts.Lobby = tlsGet, identity, metrics, bot, lobbyHooks
 	server := nethernet.NewSignalServer(opts)
 
 	// In-flight signaling outlives ctx by up to shutdownGrace.
@@ -374,6 +377,34 @@ func newBotJoin(cfg *Config, reg prometheus.Registerer, routes *nethernet.RouteT
 		Defaults: botguard.LegacySettings(false, cfg.BotBedrockMitigation, cfg.BotK, cfg.BotFloor, 0, 0)}, st, m)
 	logrus.WithField("addr", cfg.BotStoreAddr).Info("nethernet-router: bot-join protection on")
 	return nethernet.NewBotJoin(g, st, m, routes), nil
+}
+
+// newLobbyHooks wires the Bedrock waiting lobby on the bot-join store: its
+// metrics (contract C4), the lobby_switch gauge following settings, and its
+// health checker, which the caller runs: the Java status ping through the
+// lobby Velocity plus Geyser's /v1/join card. Without a store (bot nil) there
+// is no lobby: nil, and no lobby series.
+func newLobbyHooks(reg prometheus.Registerer, bot *nethernet.BotJoin, table *nethernet.LobbyTable) (*nethernet.LobbyHooks, *lobby.Checker) {
+	if bot == nil {
+		return nil, nil
+	}
+	m := lobby.NewMetrics(reg, "nethernet-router", "nethernet")
+	checker := lobby.NewChecker("waiting", m, func() (lobby.Target, bool) {
+		lb, ok := table.Waiting()
+		if !ok {
+			return lobby.Target{}, false
+		}
+		return lobby.Target{JavaAddr: lb.Java, CardURL: "http://" + lb.Signal.String() + "/v1/join"}, true
+	})
+	bot.Guard.OnSettings(func(s botguard.Settings) {
+		on := 0.0
+		if s.Lobby.BedrockWaiting {
+			on = 1
+		}
+		m.Switch.WithLabelValues("waiting").Set(on)
+	})
+	return &nethernet.LobbyHooks{Store: bot.Store, Metrics: m, Settings: bot.Guard.Lobby, Table: table,
+		Healthy: checker.Healthy, Epoch: checker.Epoch, AfterNextCheck: checker.AfterNextCheck}, checker
 }
 
 func legacyPorts(cfg *Config) []int {
