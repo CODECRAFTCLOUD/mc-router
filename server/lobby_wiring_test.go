@@ -342,8 +342,31 @@ func TestWaitingMarkerSkipsTheDetector(t *testing.T) {
 	assert.Equal(t, 0, testutil.CollectAndCount(l.m.JoinAttempts), "not counted")
 
 	l.guard.ForceAttackForTest(botID)
+	l.clk.advance(time.Minute) // one exempt join per minute (#1990)
 	assertAttackKick(t, l.joinOn(t, botHost, intentJoin, "steve"))
 	assert.Equal(t, 0, testutil.CollectAndCount(l.m.JoinAttempts), "still not counted")
+}
+
+// I-2 (#1990): a held marker exempts one join per player and server per minute
+// on this replica; later joins are counted as today.
+func TestWaitingMarkerExemptsOneJoinPerMinute(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{mitigation: true, asleep: true},
+		settings: `{"lobby":{"javaWaiting":true,"javaMaxProtocol":774}}`})
+	for _, n := range []string{"steve", "alex"} {
+		require.NoError(t, l.mr.Set("lwm:"+botID+":"+pkOf(n), "1"))
+	}
+
+	l.joinOn(t, botHost, intentJoin, "steve")
+	assert.Equal(t, 0.0, l.attempts("unknown"), "the first join is exempt")
+	l.joinOn(t, botHost, intentJoin, "steve")
+	l.joinOn(t, botHost, intentJoin, "steve")
+	assert.Equal(t, 2.0, l.attempts("unknown"), "later joins in the minute are counted")
+	l.joinOn(t, botHost, intentJoin, "alex")
+	assert.Equal(t, 2.0, l.attempts("unknown"), "another player's own exempt join")
+
+	l.clk.advance(time.Minute)
+	l.joinOn(t, botHost, intentJoin, "steve")
+	assert.Equal(t, 2.0, l.attempts("unknown"), "a new minute, a new exempt join")
 }
 
 func TestAsleepArmedJoinGoesToWaitingLobbyAndWakes(t *testing.T) {

@@ -33,9 +33,47 @@ type lobbyHealth interface {
 
 // lobbies is the lobby routing wired into the connector (uniz fork).
 type lobbies struct {
-	reg    *Lobbies
-	m      *lobby.Metrics
-	health map[string]lobbyHealth // "waiting" | "bot"
+	reg     *Lobbies
+	m       *lobby.Metrics
+	health  map[string]lobbyHealth // "waiting" | "bot"
+	exempts markerExempts
+}
+
+// markerExemptWindow bounds the detector exemption a waiting marker gives:
+// one join per player and server per window on this replica (#1990, as the
+// NetherNet router). A marker lives as long as its lobby session, so without
+// the bound one name holding one could hide a stream of joins from the
+// detector.
+const markerExemptWindow = time.Minute
+
+// markerExempts remembers when each player and server last had its exempt join.
+type markerExempts struct {
+	mu      sync.Mutex
+	at      map[string]time.Time
+	sweptAt time.Time
+}
+
+// first reports whether key's join is the one exempt join of its window, and
+// takes it.
+func (e *markerExempts) first(key string, now time.Time) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.at == nil {
+		e.at = map[string]time.Time{}
+	}
+	if now.Sub(e.sweptAt) >= markerExemptWindow { // bounds the map to keys seen this window
+		e.sweptAt = now
+		for k, t := range e.at {
+			if now.Sub(t) >= markerExemptWindow {
+				delete(e.at, k)
+			}
+		}
+	}
+	if t, ok := e.at[key]; ok && now.Sub(t) < markerExemptWindow {
+		return false
+	}
+	e.at[key] = now
+	return true
 }
 
 // UseLobbies turns on lobby routing for annotated routes; it needs the bot
@@ -95,7 +133,9 @@ func (c *Connector) guardJoin(j *join) (proceed, handedOver bool, awake *bool) {
 		held, err := c.bot.store.WaitingMarker(c.ctx, j.serverID, botguard.JavaPlayerKey(j.src, j.name))
 		j.held = err == nil && held // a store error is not held
 	}
-	j.challenged = c.bot.admit(c.ctx, j.serverID, j.src, j.name, j.srcOK, j.held) == challenged
+	// only the detector's count is bounded: the failure-memory exemption is the marker's alone
+	uncounted := j.held && c.lobby.exempts.first(j.serverID+":"+botguard.JavaPlayerKey(j.src, j.name), c.bot.now())
+	j.challenged = c.bot.admit(c.ctx, j.serverID, j.src, j.name, j.srcOK, uncounted) == challenged
 	if j.challenged && j.annotation != "" {
 		// Only a join the bot lobby could take reads the pass first: a pass
 		// holder must reach the server, not the bot lobby again. Everywhere
