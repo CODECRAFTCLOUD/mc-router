@@ -528,3 +528,12 @@ func Test_routesImpl_SetCountdownDeadlineWithoutDefaultRoute(t *testing.T) {
 		routes.SetCountdownDeadline("", time.Now().Add(time.Minute))
 	})
 }
+
+// M-12: the status path's route check cuts a host query like the lookup does.
+func TestHasRouteCutsHostQuery(t *testing.T) {
+	routes := NewRoutes(t.Context())
+	routes.CreateMapping("mc.example.com", "", nil, nil, nil, "", "")
+	assert.True(t, routes.HasRoute("mc.example.com?foo=bar"))
+	assert.True(t, routes.HasRoute("MC.example.com?foo"))
+	assert.False(t, routes.HasRoute("other.example.com?foo"))
+}

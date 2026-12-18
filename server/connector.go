@@ -805,9 +805,9 @@ func (c *Connector) findAndConnectBackend(frontendConn net.Conn,
 			logrus.WithField("serverAddress", serverAddress).
 				WithField("scalingTarget", scalingTarget).
 				Info("Scaling up backend server")
-			c.wakingServers.Increment(serverAddress)
+			c.wakingServers.Increment(wakeKey(serverAddress))
 			newBackendHostPort, err := waker(c.ctx)
-			c.wakingServers.Decrement(serverAddress)
+			c.wakingServers.Decrement(wakeKey(serverAddress))
 			if err != nil {
 				logrus.WithFields(logrus.Fields{"serverAddress": serverAddress}).WithError(err).Error("failed to wake up backend")
 				c.metrics.IncrementErrors("wakeup_failed")
@@ -1198,9 +1198,9 @@ func (c *Connector) fireWake(serverAddress string, scalingTarget ScalingTarget, 
 	// waker decrements ~as the backend becomes reachable, i.e. exactly
 	// when an awake rejoin can proceed, so any hold this causes for a
 	// concurrent awake login is sub-second.
-	c.wakingServers.Increment(serverAddress)
+	c.wakingServers.Increment(wakeKey(serverAddress))
 	go func() {
-		defer c.wakingServers.Decrement(serverAddress)
+		defer c.wakingServers.Decrement(wakeKey(serverAddress))
 		_, _ = waker(c.ctx)
 	}()
 }
@@ -1210,7 +1210,14 @@ func (c *Connector) isWakeInProgress(serverAddress string) bool {
 		return false
 	}
 
-	return c.wakingServers.GetCount(serverAddress) > 0
+	return c.wakingServers.GetCount(wakeKey(serverAddress)) > 0
+}
+
+// wakeKey is the wake-in-progress key for a handshake host: cut at "?", as the
+// route lookup does, so a join and a status ping agree whatever query each carries.
+func wakeKey(serverAddress string) string {
+	k, _, _ := strings.Cut(serverAddress, "?")
+	return k
 }
 
 // getAsleepMOTD resolves the message shown for a backend that cannot be reached.

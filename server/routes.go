@@ -507,6 +507,7 @@ func (r *routesImpl) HasRoute(serverAddress string) bool {
 	r.RLock()
 	defer r.RUnlock()
 
+	serverAddress, _, _ = strings.Cut(serverAddress, "?") // as FindBackendForServerAddress
 	serverAddress = strings.ToLower(serverAddress)
 	_, exists := r.mappings[serverAddress]
 	return exists

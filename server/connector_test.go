@@ -366,3 +366,15 @@ func TestHostQueryIsCutForLookupButReplayed(t *testing.T) {
 		t.Fatal("the backend got no connection: the host was not routed")
 	}
 }
+
+// M-12: a wake started by a join is seen by a status ping whatever host query
+// either carries.
+func TestWakeInProgressCutsHostQuery(t *testing.T) {
+	c := NewConnector(t.Context(), NewRoutes(t.Context()), nil, discardMetricsBuilder{}.BuildConnectorMetrics(), false, false, nil, false)
+	release := make(chan struct{})
+	c.fireWake("mc.example.com?a=1", nil, func(context.Context) (string, error) { <-release; return "", nil })
+	assert.True(t, c.isWakeInProgress("mc.example.com"))
+	assert.True(t, c.isWakeInProgress("mc.example.com?b=2"))
+	close(release)
+	assert.Eventually(t, func() bool { return !c.isWakeInProgress("mc.example.com") }, 2*time.Second, 10*time.Millisecond)
+}
