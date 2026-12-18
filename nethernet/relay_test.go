@@ -1620,13 +1620,13 @@ func startTwoReplicaLobby(t *testing.T, idleA, idleB time.Duration) *twoReplicaL
 	return x
 }
 
-// judge lets A's judgement run and asserts it wrote no failure.
+// judgeWritesNothing lets A's copy end and asserts no failure was written. A
+// copy that adopted B's flag is never judged (x.judged stays false).
 func (x *twoReplicaLobby) judgeWritesNothing(t *testing.T) {
 	t.Helper()
 	require.Eventually(t, func() bool { return x.a.activeSession(testPair) == nil }, 5*time.Second, 10*time.Millisecond, "A reaps its copy")
 	close(x.release)
-	require.Eventually(t, x.judged.Load, 2*time.Second, 10*time.Millisecond)
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
 	assert.False(t, x.f.mr.Exists(lobbyLFM), "B's copy reached the game")
 	assert.Equal(t, 0.0, x.f.failWrites())
 }
@@ -1639,25 +1639,27 @@ func TestRelayOwnRefreshKeepsAnotherReplicasReached(t *testing.T) {
 	time.Sleep(time.Until(x.aRefresh.Add(600 * time.Millisecond))) // past A's IdleTimeout/2
 	send(t, x.c, x.aAddr, dtlsData)
 	x.bds.expect(t, dtlsData)
-	require.Eventually(t, func() bool {
-		s, ok, err := x.shared.GetSession(t.Context(), testPair)
-		return err == nil && ok && !s.Reached
-	}, 2*time.Second, 10*time.Millisecond, "A's refresh overwrote the shared session")
+	time.Sleep(200 * time.Millisecond) // A's publish runs on a worker
+	s, ok, err := x.shared.GetSession(t.Context(), testPair)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.True(t, s.Reached, "A's refresh no longer writes Reached=false over B's (review Q-1)")
 	x.judgeWritesNothing(t)
 }
 
 // Fix round 2, R-1 shape 2: B's session key expires before A judges; the
-// reached flag lives 2*IdleTimeout + CheckEvery + 2*CheckTimeout (69 s with
+// reached flag lives 2*IdleTimeout + CheckEvery + CheckTimeout + 5 s (72 s with
 // the default 30 s IdleTimeout).
 func TestRelayReachedOutlivesTheSessionKey(t *testing.T) {
 	x := startTwoReplicaLobby(t, 200*time.Millisecond, 30*time.Second)
-	assert.Equal(t, 69*time.Second, x.smr.TTL("nn:reached:"+testPair))
+	assert.Equal(t, 72*time.Second, x.smr.TTL("nn:reached:"+testPair))
 	require.Eventually(t, func() bool { return x.a.activeSession(testPair) == nil }, 5*time.Second, 10*time.Millisecond, "A reaps its copy")
 	x.smr.FastForward(31 * time.Second) // past B's session TTL
 	_, ok, err := x.shared.GetSession(t.Context(), testPair)
 	require.NoError(t, err)
 	require.False(t, ok, "B's session key expired")
 	x.judgeWritesNothing(t)
+	assert.True(t, x.judged.Load(), "A's copy was judged and read the flag")
 }
 
 // Fix round 2, R-2: with a shared registry, as in prod, a session that
@@ -1690,4 +1692,25 @@ func TestRelayLobbyFailureWrittenWithASharedRegistry(t *testing.T) {
 			assert.Equal(t, 1.0, f.failWrites())
 		})
 	}
+}
+
+// Fix round 3, Q-1: ICE moves the client from B's flow to A's after B
+// reached. A's copy never passes the threshold itself but outlives B's flag
+// (the 70 s jump); it learned the flag on its own publish and keeps it alive.
+func TestRelayCopyAdoptsAnotherReplicasReached(t *testing.T) {
+	x := startTwoReplicaLobby(t, time.Second, 30*time.Second)
+	time.Sleep(time.Until(x.aRefresh.Add(600 * time.Millisecond))) // past A's IdleTimeout/2
+	send(t, x.c, x.aAddr, dtlsData)
+	x.bds.expect(t, dtlsData)
+	time.Sleep(200 * time.Millisecond) // A's publish runs on a worker
+	rs := x.a.activeSession(testPair)
+	require.NotNil(t, rs, "A still holds its copy")
+	assert.True(t, rs.reached.Load(), "A's publish adopts the shared flag")
+	x.smr.FastForward(70 * time.Second) // B's flag and refreshes are long gone
+	time.Sleep(400 * time.Millisecond)  // past A's IdleTimeout/2 since its publish
+	send(t, x.c, x.aAddr, dtlsData)     // A carries the rest of the stay
+	x.bds.expect(t, dtlsData)
+	time.Sleep(200 * time.Millisecond)
+	assert.True(t, x.smr.Exists("nn:reached:"+testPair), "A refreshes the flag itself")
+	x.judgeWritesNothing(t)
 }
