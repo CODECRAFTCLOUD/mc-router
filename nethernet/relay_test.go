@@ -577,7 +577,9 @@ func TestRelaySessionsGaugeTracksSignaledAndBound(t *testing.T) {
 	opt := defaultOpts(m)
 	opt.HardReap = 300 * time.Millisecond
 	r, relayAddr := startRelay(t, NewMemoryRegistry(), nil, opt)
-	gauge := func(state string) float64 { return testutil.ToFloat64(m.Sessions.WithLabelValues("srv-1", state, "false")) }
+	gauge := func(state string) float64 {
+		return testutil.ToFloat64(m.Sessions.WithLabelValues("srv-1", state, "false"))
+	}
 
 	require.NoError(t, r.Register(t.Context(), testPair, session(bds)))
 	assert.Equal(t, 1.0, gauge("signaled"))
@@ -1517,7 +1519,7 @@ func TestRelayOtherReplicaReachedWritesNoFailure(t *testing.T) {
 	_, bAddr := startRelay(t, NewMemoryRegistry(), shared, optB)
 
 	bindLobby(t, a, aAddr, bds, lobbySessionOf(bds)) // A's flow: a few bytes, then idle
-	c2 := newClient(t)                                // a second candidate of the same client lands on B
+	c2 := newClient(t)                               // a second candidate of the same client lands on B
 	retransmit(t, c2, bAddr, signedBinding(testPair, testPwd), bds)
 	pushToClient(t, c2, bAddr, bds, lobbyReachedBytesBedrock+1)
 	require.Eventually(t, func() bool {
