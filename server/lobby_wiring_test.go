@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -545,4 +546,77 @@ func TestJoinRouteEveryValue(t *testing.T) {
 			}
 		})
 	}
+}
+
+// storeLog records every store command as "CMD firstArg" and answers an error
+// to the rj: MGETs whose 1-based number is in failRj.
+func storeLog(mr *miniredis.Miniredis, failRj ...int) func() []string {
+	var mu sync.Mutex
+	var seen []string
+	rj := 0
+	mr.Server().SetPreHook(func(p *mrserver.Peer, cmd string, args ...string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		first := ""
+		if len(args) > 0 {
+			first = args[0]
+		}
+		seen = append(seen, strings.ToUpper(cmd)+" "+first)
+		if strings.EqualFold(cmd, "MGET") && strings.HasPrefix(first, "rj:") {
+			rj++
+			if slices.Contains(failRj, rj) {
+				p.WriteError("ERR injected")
+				return true
+			}
+		}
+		return false
+	})
+	return func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), seen...) }
+}
+
+func rjReads(log []string) int {
+	n := 0
+	for _, c := range log {
+		if strings.HasPrefix(c, "MGET rj:") {
+			n++
+		}
+	}
+	return n
+}
+
+// I-1: with the bot lobby unable to take the join, a challenged join reads the
+// rejoin state once, inside today's challenge, as base 890357f did; an error
+// injected on a second read never fires, so the join gets the attack kick.
+func TestChallengedJoinReadsRejoinOnceWithoutBotLobby(t *testing.T) {
+	cases := map[string]lobbyLabOpts{
+		"unannotated":             {annotation: "-"},
+		"annotated, every off":    {settings: `{"lobby":{}}`},
+		"annotated, waiting only": {settings: `{"lobby":{"javaWaiting":true,"javaMaxProtocol":774}}`},
+	}
+	for name, o := range cases {
+		t.Run(name, func(t *testing.T) {
+			o.bot = botLabOpts{mitigation: true}
+			l := newLobbyLab(t, o)
+			l.guard.ForceAttackForTest(botID)
+			log := storeLog(l.mr, 2)
+			assertAttackKick(t, l.joinOn(t, botHost, intentJoin, "steve"))
+			assert.Equal(t, 1, rjReads(log()), "one rejoin read: %v", log())
+			assert.Equal(t, int32(0), l.dialed.Load(), "the bot never reaches the customer's backend")
+			assert.Equal(t, 1.0, l.challenges("kicked"))
+		})
+	}
+}
+
+// I-1: a failed pass read while the bot lobby could take the join runs today's
+// challenge: never an admit, never the bot lobby.
+func TestPassReadErrorRunsTodaysChallenge(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{mitigation: true}})
+	l.guard.ForceAttackForTest(botID)
+	log := storeLog(l.mr, 1)
+	assertAttackKick(t, l.joinOn(t, botHost, intentJoin, "steve"))
+	assert.Equal(t, 2, rjReads(log()), "the failed pass read, then today's challenge: %v", log())
+	l.botLobby.assertNoArrival(t)
+	assert.Equal(t, int32(0), l.dialed.Load())
+	assert.Equal(t, 1.0, l.challenges("kicked"))
+	assert.Equal(t, 0.0, l.challenges("store_error"), "the pass read's error is not the challenge's")
 }

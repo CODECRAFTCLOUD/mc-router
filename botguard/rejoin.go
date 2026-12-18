@@ -93,10 +93,15 @@ func (s *Store) Rejoin(ctx context.Context, serverID, source, name string, now t
 	return pass, nil
 }
 
+// rejoinPassRead is RejoinPassHeld's store op; on its error the caller runs
+// today's challenge (and grants no lobby exemption).
+const rejoinPassRead = "rejoin_pass_read"
+
 // RejoinPassHeld reports whether source holds a rejoin pass on serverID (one
 // the challenge earned or the API's bot-lobby pass wrote): the local cache,
-// then the store. It never writes. Unlike Rejoin it does not fail open: on a
-// store error it answers (false, err) and the caller decides.
+// then the store, whose pass it caches as Rejoin does. It never writes to the
+// store. Unlike Rejoin it does not fail open: on a store error it answers
+// (false, err) and the caller decides.
 func (s *Store) RejoinPassHeld(ctx context.Context, serverID, source string, now time.Time) (bool, error) {
 	key := "rj:" + serverID + ":" + source
 	ms := now.UnixMilli()
@@ -106,12 +111,16 @@ func (s *Store) RejoinPassHeld(ctx context.Context, serverID, source string, now
 	if local.PassUntil > ms {
 		return true, nil
 	}
-	vs, err := s.mget(ctx, "lobby_rejoin_pass", []string{key})
+	vs, err := s.mget(ctx, rejoinPassRead, []string{key})
 	if err != nil {
 		return false, err
 	}
 	remote, ok := decodeRejoin(vs[0])
-	return ok && remote.PassUntil > ms, nil
+	if !ok || remote.PassUntil <= ms {
+		return false, nil
+	}
+	s.remember(key, remote, now)
+	return true, nil
 }
 
 func decodeRejoin(v any) (st rejoinState, ok bool) {

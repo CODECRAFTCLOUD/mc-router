@@ -96,6 +96,21 @@ func (c *Connector) guardJoin(j *join) (proceed, handedOver bool, awake *bool) {
 		j.held = err == nil && held // a store error is not held
 	}
 	j.challenged = c.bot.admit(c.ctx, j.serverID, j.src, j.name, j.srcOK, j.held) == challenged
+	if j.challenged && j.annotation != "" {
+		// Only a join the bot lobby could take reads the pass first: a pass
+		// holder must reach the server, not the bot lobby again. Everywhere
+		// else today's challenge decides the pass with its one read.
+		if on, _ := c.bot.guard.Lobby().On(botguard.LobbyBot, j.serverID); on {
+			held, err := c.bot.store.RejoinPassHeld(c.ctx, j.serverID, j.src, c.bot.now())
+			switch {
+			case err != nil: // never an admit, never the bot lobby
+				return c.bot.challenge(c.ctx, j.front, j.serverID, j.src, j.name, j.protocol), false, nil
+			case held:
+				c.bot.m.BotChallenge.WithLabelValues(j.serverID, "passed").Inc()
+				j.challenged = false
+			}
+		}
+	}
 
 	// a challenged join is decided without the probe, so a bot costs the
 	// customer's backend no dial (ruling R-6)

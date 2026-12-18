@@ -121,6 +121,8 @@ func (s *Store) done(op string, err error) error {
 		switch {
 		case strings.HasPrefix(op, "lobby_"): // every lobby op fails closed to today's behaviour
 			msg = "botguard: router state store unavailable; no lobby route: today's behaviour"
+		case op == rejoinPassRead:
+			msg = "botguard: router state store unavailable; rejoin pass not read: today's challenge, no lobby"
 		case op == attackSeenRead:
 			msg = "botguard: router state store unavailable; failing closed: no known-good mint"
 		}

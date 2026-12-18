@@ -74,16 +74,14 @@ const (
 	challenged         // an unknown source while the server is under attack and filtered
 )
 
-// admit counts one join attempt (unless exempt: the player holds a waiting
-// marker, N-1) and returns challenged for an unknown source while the server is
-// under attack and its profile filters (Guard.Filtering: the profile's
-// mitigation, not paused). A known-good source or a held rejoin pass (rj:, the
-// challenge's or the API's bot-lobby pass) is admitted. It never kicks and
-// never runs the challenge: the caller routes a challenged join to the bot
-// lobby or to challenge. Any store error admits, counted in
-// bot_challenge_total as store_error; a held pass is counted as passed.
-// name is the Login Start name; the challenge, not admit, waits per name.
-func (b *botJoin) admit(ctx context.Context, serverID, src, name string, srcOK, exempt bool) verdict {
+// admit counts one join attempt (unless exempt) and returns challenged for an
+// unknown source while the server is under attack and its profile filters
+// (Guard.Filtering: the profile's mitigation, not paused). It never kicks and
+// reads no rejoin state: the caller runs the challenge, whose Rejoin decides
+// the pass as today, or routes the join to the bot lobby. A known-good lookup
+// error admits, counted in bot_challenge_total as store_error, as today. The
+// third argument, the Login Start name, is unused: the challenge waits per name.
+func (b *botJoin) admit(ctx context.Context, serverID, src, _ string, srcOK, exempt bool) verdict {
 	var known bool
 	var err error
 	if srcOK {
@@ -95,18 +93,11 @@ func (b *botJoin) admit(ctx context.Context, serverID, src, name string, srcOK, 
 	if known || !b.guard.Filtering(serverID) || !b.guard.UnderAttack(serverID) || !challengeable(src, srcOK) {
 		return admitted
 	}
-	if err == nil { // a known-good lookup error lets the attempt through
-		var pass bool
-		if pass, err = b.store.RejoinPassHeld(ctx, serverID, src, b.now()); err == nil && !pass {
-			return challenged
-		}
+	if err != nil { // a known-good lookup error lets the attempt through
+		b.m.BotChallenge.WithLabelValues(serverID, "store_error").Inc()
+		return admitted
 	}
-	result := "passed"
-	if err != nil {
-		result = "store_error"
-	}
-	b.m.BotChallenge.WithLabelValues(serverID, result).Inc()
-	return admitted
+	return challenged
 }
 
 // challenge runs today's rejoin challenge on a challenged join: the wait is per

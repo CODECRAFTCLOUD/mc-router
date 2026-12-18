@@ -209,12 +209,12 @@ func TestRejoinPassHeldNeverWrites(t *testing.T) {
 	}
 
 	assert.False(t, held(), "no key")
+	put(now.UnixMilli() - 1) // before the future pass: a pass read is cached
+	assert.False(t, held(), "pass in the past")
 	put(now.UnixMilli() + 60_000)
 	assert.True(t, held(), "pass in the future")
-	put(now.UnixMilli() - 1)
-	assert.False(t, held(), "pass in the past")
 	v, _ := mr.Get(key)
-	assert.Contains(t, v, strconv.FormatInt(now.UnixMilli()-1, 10), "the stored pass is untouched")
+	assert.Contains(t, v, strconv.FormatInt(now.UnixMilli()+60_000, 10), "the stored pass is untouched")
 }
 
 func TestJavaPlayerKeyCutsName(t *testing.T) {
@@ -251,4 +251,39 @@ func TestLobbyStoreErrorLogSaysToday(t *testing.T) {
 	msg := hook.LastEntry().Message
 	assert.NotContains(t, msg, "failing open")
 	assert.Contains(t, msg, "today's behaviour")
+}
+
+// A pass found in the store is cached like Rejoin caches one, so a source
+// whose pass came from another replica or the API does not hit the store on
+// every join.
+func TestRejoinPassHeldCachesAStorePass(t *testing.T) {
+	st, mr, _ := newTestStore(t)
+	now := time.UnixMilli(1_766_000_000_000)
+	key := "rj:" + lsid + ":" + lsrc
+	v, _ := json.Marshal(rejoinState{First: now.UnixMilli(), Last: now.UnixMilli(), PassUntil: now.UnixMilli() + 60_000})
+	require.NoError(t, mr.Set(key, string(v)))
+	held, err := st.RejoinPassHeld(t.Context(), lsid, lsrc, now)
+	require.NoError(t, err)
+	require.True(t, held)
+
+	mr.SetError("LOADING")
+	held, err = st.RejoinPassHeld(t.Context(), lsid, lsrc, now.Add(time.Second))
+	require.NoError(t, err, "answered from the local cache")
+	assert.True(t, held)
+}
+
+// I-1: the pass read is named for what failed, and its log line says the join
+// gets today's challenge, not "failing open" or "no lobby route".
+func TestRejoinPassReadErrorIsNamed(t *testing.T) {
+	hook := logrustest.NewGlobal()
+	t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+	st, mr, m := newTestStore(t)
+	mr.SetError("LOADING")
+	_, err := st.RejoinPassHeld(t.Context(), lsid, lsrc, time.Now())
+	require.Error(t, err)
+	assert.Equal(t, 1.0, testutil.ToFloat64(m.storeErrors.WithLabelValues("rejoin_pass_read")))
+	require.NotEmpty(t, hook.AllEntries())
+	msg := hook.LastEntry().Message
+	assert.NotContains(t, msg, "failing open")
+	assert.Contains(t, msg, "rejoin pass not read")
 }
