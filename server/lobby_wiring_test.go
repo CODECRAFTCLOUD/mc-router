@@ -648,3 +648,41 @@ func TestPassReadErrorRunsTodaysChallenge(t *testing.T) {
 	assert.Equal(t, 1.0, l.challenges("kicked"))
 	assert.Equal(t, 0.0, l.challenges("store_error"), "the pass read's error is not the challenge's")
 }
+
+// M-10: with every lobby switch off, an annotated route makes the same
+// backend dials and store commands as an unannotated one, whatever the join.
+func TestAnnotatedRouteWithEverySwitchOffIsToday(t *testing.T) {
+	const off = `{"lobby":{"javaWaiting":false,"bot":false,"javaMaxProtocol":774,"botRatePerMinute":6}}`
+	cases := map[string]struct {
+		asleep, attack bool
+	}{
+		"awake":            {},
+		"asleep":           {asleep: true},
+		"under attack":     {attack: true},
+		"asleep, attacked": {asleep: true, attack: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			run := func(annotation string) (reply string, dialed int32, log func() []string) {
+				l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{mitigation: true, asleep: tc.asleep},
+					annotation: annotation, settings: off})
+				if tc.attack {
+					l.guard.ForceAttackForTest(botID)
+				}
+				log = storeLog(l.mr)
+				reply = l.joinOn(t, botHost, intentJoin, "steve")
+				l.botLobby.assertNoArrival(t)
+				l.waiting.assertNoArrival(t)
+				return reply, l.dialed.Load(), log
+			}
+			todayReply, todayDials, todayLog := run("-")
+			reply, dials, log := run("on")
+			assert.Equal(t, todayReply, reply)
+			assert.Equal(t, todayDials, dials, "backend dials")
+			sorted := func(f func() []string) []string { s := f(); slices.Sort(s); return s }
+			assert.EventuallyWithT(t, func(c *assert.CollectT) { // the rejoin write is asynchronous
+				assert.Equal(c, sorted(todayLog), sorted(log))
+			}, 2*time.Second, 20*time.Millisecond)
+		})
+	}
+}
