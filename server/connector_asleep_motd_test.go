@@ -114,3 +114,50 @@ func TestAsleepMOTD_PerRouteMOTDOutranksGlobalWhenWakeable(t *testing.T) {
 	assert.Contains(t, jsonStr, "failed to boot")
 	assert.NotContains(t, jsonStr, "join to wake me", "the per-route message is authoritative")
 }
+
+// M-12: a status ping whose host carries a "?" query, on a route with an empty
+// backend, gets that route's own MOTD.
+func TestAsleepMOTD_HostQueryGetsRouteMOTD(t *testing.T) {
+	routes := NewRoutes(t.Context())
+	routes.CreateMapping("mc.example.com", "", nil, nil, nil, "stopped by owner", "")
+	c := NewConnector(t.Context(), routes, nil, discardMetricsBuilder{}.BuildConnectorMetrics(), false, false, nil, false)
+	c.UseAsleepMOTD("join to wake me")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	go c.acceptConnections(ln, 0)
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, writeTestPacket(conn, 0x00, func(w io.Writer) {
+		_ = mcproto.WriteVarInt(w, 772)
+		_ = mcproto.WriteString(w, "mc.example.com?foo=bar")
+		_, _ = w.Write([]byte{0x63, 0xdd})
+		_ = mcproto.WriteVarInt(w, 1)
+	}))
+	require.NoError(t, writeTestPacket(conn, 0x00, nil))
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	frame, err := mcproto.ReadFrame(bufio.NewReader(conn), conn.RemoteAddr())
+	require.NoError(t, err, "a status reply")
+	r := bytes.NewReader(frame.Payload)
+	_, err = mcproto.ReadVarInt(r)
+	require.NoError(t, err)
+	jsonStr, err := mcproto.ReadString(r)
+	require.NoError(t, err)
+	assert.Contains(t, jsonStr, "stopped by owner")
+}
+
+// M-12: every MOTD lookup cuts a host query like the route lookup does.
+func TestMOTDLookupsCutHostQuery(t *testing.T) {
+	routes := NewRoutes(t.Context())
+	routes.CreateMapping("mc.example.com", "", nil, nil, nil, "asleep", "loading")
+	host := "MC.example.com?foo=bar"
+	assert.Equal(t, "asleep", routes.GetAsleepMOTD(host))
+	assert.Equal(t, "loading", routes.GetLoadingMOTD(host))
+	r := routes.(*routesImpl)
+	r.RLock()
+	_, ok := r.motdMapping(host)
+	r.RUnlock()
+	assert.True(t, ok, "motdMapping")
+}

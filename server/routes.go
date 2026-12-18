@@ -277,6 +277,7 @@ func (r *routesImpl) GetAsleepMOTD(serverAddress string) string {
 		return formatMOTD(r.defaultRoute.asleepMOTD, r.defaultRoute.countdownDeadline)
 	}
 
+	serverAddress, _, _ = strings.Cut(serverAddress, "?") // as FindBackendForServerAddress
 	serverAddress = strings.ToLower(serverAddress)
 	if m, ok := r.mappings[serverAddress]; ok {
 		return formatMOTD(m.asleepMOTD, m.countdownDeadline)
@@ -295,6 +296,7 @@ func (r *routesImpl) GetLoadingMOTD(serverAddress string) string {
 		return formatMOTD(r.defaultRoute.loadingMOTD, r.defaultRoute.countdownDeadline)
 	}
 
+	serverAddress, _, _ = strings.Cut(serverAddress, "?") // as FindBackendForServerAddress
 	serverAddress = strings.ToLower(serverAddress)
 	if m, ok := r.mappings[serverAddress]; ok {
 		return formatMOTD(m.loadingMOTD, m.countdownDeadline)
@@ -310,6 +312,7 @@ func (r *routesImpl) motdMapping(serverAddress string) (mapping, bool) {
 		}
 		return *r.defaultRoute, true
 	}
+	serverAddress, _, _ = strings.Cut(serverAddress, "?") // as FindBackendForServerAddress
 	m, ok := r.mappings[strings.ToLower(serverAddress)]
 	return m, ok
 }
