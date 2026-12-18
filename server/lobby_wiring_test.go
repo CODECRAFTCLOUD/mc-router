@@ -338,6 +338,7 @@ func TestBotLobbyOffGivesTodaysChallenge(t *testing.T) {
 			}
 			assertAttackKick(t, l.joinOn(t, botHost, intentJoin, "steve"))
 			assert.Equal(t, 1.0, l.challenges("kicked"))
+			l.assertZeroInitialised(t, tc.reason)
 			want := 1.0
 			if tc.reason == "switch" || tc.reason == "canary" {
 				want = 0 // not a fallback for the bot lobby (M-2 ruling)
