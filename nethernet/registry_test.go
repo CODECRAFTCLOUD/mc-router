@@ -170,3 +170,23 @@ func TestRegistryOldSessionIsNotALobbySession(t *testing.T) {
 	assert.False(t, got.Lobby)
 	assert.False(t, got.Reached)
 }
+
+func TestRegistryReachedFlag(t *testing.T) {
+	for _, tc := range registryCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			reached, err := tc.reg.Reached(ctx, "2c69:QXyz")
+			require.NoError(t, err)
+			assert.False(t, reached)
+			require.NoError(t, tc.reg.MarkReached(ctx, "2c69:QXyz", 10*time.Second))
+			require.NoError(t, tc.reg.PutSession(ctx, "2c69:QXyz", testSession, time.Minute), "a session write leaves the flag")
+			reached, err = tc.reg.Reached(ctx, "2c69:QXyz")
+			require.NoError(t, err)
+			assert.True(t, reached)
+			tc.advance(11 * time.Second)
+			reached, err = tc.reg.Reached(ctx, "2c69:QXyz")
+			require.NoError(t, err)
+			assert.False(t, reached, "the flag expires")
+		})
+	}
+}

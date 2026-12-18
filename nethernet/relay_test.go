@@ -655,6 +655,14 @@ func (hungRegistry) DeleteClient(ctx context.Context, _ netip.AddrPort) error {
 	<-ctx.Done()
 	return ctx.Err()
 }
+func (hungRegistry) MarkReached(ctx context.Context, _ string, _ time.Duration) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (hungRegistry) Reached(ctx context.Context, _ string) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
+}
 
 func TestRelayReadLoopNeverWaitsOnASlowSharedRegistry(t *testing.T) {
 	bds := startBDS(t)
@@ -1564,4 +1572,120 @@ func TestRelayAdoptedSessionKeepsTheEpochGuard(t *testing.T) {
 	require.Eventually(t, func() bool { return f.health.calls.Load() == 1 }, 3*time.Second, 10*time.Millisecond, "B judged it")
 	time.Sleep(200 * time.Millisecond)
 	assert.False(t, f.mr.Exists(lobbyLFM), "epoch moved since B bound it")
+}
+
+// twoReplicaLobby: replica A binds the lobby session and is judged only when
+// release closes; replica B (IdleTimeout idleB) adopts it through a second
+// candidate of the same client and carries the game past the threshold.
+type twoReplicaLobby struct {
+	f        *lobbyRelayFixture
+	bds      *fakeBDS
+	smr      *miniredis.Miniredis
+	shared   Registry
+	a        *Relay
+	aAddr    netip.AddrPort
+	c        *net.UDPConn
+	release  chan struct{}
+	judged   atomic.Bool
+	aRefresh time.Time
+}
+
+func startTwoReplicaLobby(t *testing.T, idleA, idleB time.Duration) *twoReplicaLobby {
+	t.Helper()
+	x := &twoReplicaLobby{f: newLobbyRelayFixture(t), bds: startBDS(t), release: make(chan struct{})}
+	x.f.putLobbyKeys(time.Minute)
+	x.smr, x.shared = sharedRedis(t)
+	hooksA := *x.f.hooks
+	hooksA.AfterNextCheck = func(context.Context) (bool, uint64) { <-x.release; x.judged.Store(true); return true, 0 }
+	optA := defaultOpts(nil)
+	optA.IdleTimeout = idleA
+	optA.Lobby = &hooksA
+	x.a, x.aAddr = startRelay(t, NewMemoryRegistry(), x.shared, optA)
+	optB := defaultOpts(nil)
+	optB.IdleTimeout = idleB
+	optB.Lobby = x.f.hooks
+	_, bAddr := startRelay(t, NewMemoryRegistry(), x.shared, optB)
+
+	x.c = bindLobby(t, x.a, x.aAddr, x.bds, lobbySessionOf(x.bds))
+	x.aRefresh = time.Now()
+	c2 := newClient(t)
+	retransmit(t, c2, bAddr, signedBinding(testPair, testPwd), x.bds)
+	pushToClient(t, c2, bAddr, x.bds, lobbyReachedBytesBedrock+1)
+	require.Eventually(t, func() bool {
+		s, ok, err := x.shared.GetSession(t.Context(), testPair)
+		return err == nil && ok && s.Reached
+	}, 2*time.Second, 10*time.Millisecond, "B published Reached")
+	return x
+}
+
+// judge lets A's judgement run and asserts it wrote no failure.
+func (x *twoReplicaLobby) judgeWritesNothing(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool { return x.a.activeSession(testPair) == nil }, 5*time.Second, 10*time.Millisecond, "A reaps its copy")
+	close(x.release)
+	require.Eventually(t, x.judged.Load, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
+	assert.False(t, x.f.mr.Exists(lobbyLFM), "B's copy reached the game")
+	assert.Equal(t, 0.0, x.f.failWrites())
+}
+
+// Fix round 2, R-1 shape 1: A's own refresh, from a datagram on A's flow after
+// B reached, writes the shared session back with Reached=false; A's judgement
+// must still see that the session reached the game.
+func TestRelayOwnRefreshKeepsAnotherReplicasReached(t *testing.T) {
+	x := startTwoReplicaLobby(t, time.Second, time.Minute)
+	time.Sleep(time.Until(x.aRefresh.Add(600 * time.Millisecond))) // past A's IdleTimeout/2
+	send(t, x.c, x.aAddr, dtlsData)
+	x.bds.expect(t, dtlsData)
+	require.Eventually(t, func() bool {
+		s, ok, err := x.shared.GetSession(t.Context(), testPair)
+		return err == nil && ok && !s.Reached
+	}, 2*time.Second, 10*time.Millisecond, "A's refresh overwrote the shared session")
+	x.judgeWritesNothing(t)
+}
+
+// Fix round 2, R-1 shape 2: B's session key expires before A judges; the
+// reached flag lives 2*IdleTimeout + CheckEvery + 2*CheckTimeout (69 s with
+// the default 30 s IdleTimeout).
+func TestRelayReachedOutlivesTheSessionKey(t *testing.T) {
+	x := startTwoReplicaLobby(t, 200*time.Millisecond, 30*time.Second)
+	assert.Equal(t, 69*time.Second, x.smr.TTL("nn:reached:"+testPair))
+	require.Eventually(t, func() bool { return x.a.activeSession(testPair) == nil }, 5*time.Second, 10*time.Millisecond, "A reaps its copy")
+	x.smr.FastForward(31 * time.Second) // past B's session TTL
+	_, ok, err := x.shared.GetSession(t.Context(), testPair)
+	require.NoError(t, err)
+	require.False(t, ok, "B's session key expired")
+	x.judgeWritesNothing(t)
+}
+
+// Fix round 2, R-2: with a shared registry, as in prod, a session that
+// reached the game nowhere is still written as a failure.
+func TestRelayLobbyFailureWrittenWithASharedRegistry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dropShared bool
+	}{{"shared session not reached", false}, {"shared session gone", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLobbyRelayFixture(t)
+			f.putLobbyKeys(time.Minute)
+			bds := startBDS(t)
+			smr, shared := sharedRedis(t)
+			release := make(chan struct{})
+			hooks := *f.hooks
+			hooks.AfterNextCheck = func(context.Context) (bool, uint64) { <-release; return true, 0 }
+			opt := defaultOpts(nil)
+			opt.IdleTimeout = 200 * time.Millisecond
+			opt.Lobby = &hooks
+			r, relayAddr := startRelay(t, NewMemoryRegistry(), shared, opt)
+			bindLobby(t, r, relayAddr, bds, lobbySessionOf(bds))
+			require.Eventually(t, func() bool { return smr.Exists("nn:sess:" + testPair) }, 2*time.Second, 10*time.Millisecond, "published")
+			require.Eventually(t, func() bool { return r.activeSession(testPair) == nil }, 3*time.Second, 10*time.Millisecond, "reaped")
+			if tc.dropShared {
+				smr.Del("nn:sess:" + testPair)
+			}
+			close(release)
+			require.Eventually(t, func() bool { return f.mr.Exists(lobbyLFM) }, 2*time.Second, 10*time.Millisecond, "failure memory")
+			assert.Equal(t, 1.0, f.failWrites())
+		})
+	}
 }

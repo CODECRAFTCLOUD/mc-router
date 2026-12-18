@@ -35,8 +35,9 @@ type Session struct {
 	// a failure of this session is never written to the failure memory (it
 	// followed the lobby's own transfer, ruling M14).
 	// Reached is set once the lobby sent the client lobbyReachedBytesBedrock,
-	// and published at once, so a replica that adopts the session later never
-	// reads its end as a failure.
+	// and published at once, so a replica that adopts the session later starts
+	// its copy reached. A copy's end is judged on the separate reached flag
+	// (Registry.MarkReached), which another copy's refresh cannot clear.
 	Lobby   bool   `json:"lobby,omitempty"`
 	XUID    string `json:"xuid,omitempty"`
 	Reached bool   `json:"reached,omitempty"`
@@ -51,6 +52,10 @@ type Registry interface {
 	BindClient(ctx context.Context, client netip.AddrPort, pair string, ttl time.Duration) error
 	LookupClient(ctx context.Context, client netip.AddrPort) (string, bool, error)
 	DeleteClient(ctx context.Context, client netip.AddrPort) error
+	// MarkReached sets the pair's reached flag for ttl. The flag is a key of
+	// its own: no session write overwrites or clears it.
+	MarkReached(ctx context.Context, pair string, ttl time.Duration) error
+	Reached(ctx context.Context, pair string) (bool, error)
 }
 
 type memEntry[T any] struct {
@@ -63,12 +68,13 @@ type memoryRegistry struct {
 	mu       sync.Mutex
 	sessions map[string]memEntry[Session]
 	clients  map[netip.AddrPort]memEntry[string]
+	reached  map[string]time.Time // pair -> expiry
 }
 
 func NewMemoryRegistry() Registry { return newMemoryRegistry(time.Now) }
 
 func newMemoryRegistry(now func() time.Time) *memoryRegistry {
-	return &memoryRegistry{now: now, sessions: map[string]memEntry[Session]{}, clients: map[netip.AddrPort]memEntry[string]{}}
+	return &memoryRegistry{now: now, sessions: map[string]memEntry[Session]{}, clients: map[netip.AddrPort]memEntry[string]{}, reached: map[string]time.Time{}}
 }
 
 // sweep drops expired entries so pairs that never bind do not pile up. Callers hold mu.
@@ -81,6 +87,11 @@ func (m *memoryRegistry) sweep(now time.Time) {
 	for k, e := range m.clients {
 		if !now.Before(e.expires) {
 			delete(m.clients, k)
+		}
+	}
+	for k, exp := range m.reached {
+		if !now.Before(exp) {
+			delete(m.reached, k)
 		}
 	}
 }
@@ -130,10 +141,27 @@ func (m *memoryRegistry) DeleteClient(_ context.Context, client netip.AddrPort) 
 	return nil
 }
 
+func (m *memoryRegistry) MarkReached(_ context.Context, pair string, ttl time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	m.sweep(now)
+	m.reached[pair] = now.Add(ttl)
+	return nil
+}
+
+func (m *memoryRegistry) Reached(_ context.Context, pair string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	exp, ok := m.reached[pair]
+	return ok && m.now().Before(exp), nil
+}
+
 type redisRegistry struct{ c *redis.Client }
 
 // NewRedisRegistry shares sessions across router replicas: keys nn:sess:<pair>
-// (JSON Session) and nn:client:<ip:port> (pair), both with a TTL. The client
+// (JSON Session), nn:client:<ip:port> (pair) and nn:reached:<pair> (the
+// reached flag), each with a TTL. The client
 // must set ContextTimeoutEnabled: without it go-redis ignores context deadlines
 // and a hung server holds every call for ReadTimeout (5 s by default).
 func NewRedisRegistry(c *redis.Client) (Registry, error) {
@@ -183,4 +211,13 @@ func (r *redisRegistry) LookupClient(ctx context.Context, client netip.AddrPort)
 
 func (r *redisRegistry) DeleteClient(ctx context.Context, client netip.AddrPort) error {
 	return r.c.Del(ctx, "nn:client:"+client.String()).Err()
+}
+
+func (r *redisRegistry) MarkReached(ctx context.Context, pair string, ttl time.Duration) error {
+	return r.c.Set(ctx, "nn:reached:"+pair, "1", ttl).Err()
+}
+
+func (r *redisRegistry) Reached(ctx context.Context, pair string) (bool, error) {
+	n, err := r.c.Exists(ctx, "nn:reached:"+pair).Result()
+	return n == 1, err
 }
