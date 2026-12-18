@@ -227,6 +227,15 @@ func (l *lobbyLab) joinOn(t *testing.T, host string, intent mcproto.State, name 
 	return reply(conn)
 }
 
+// assertZeroInitialised fails when a fallback the join counted is not one
+// NewMetrics creates at 0 at startup (lobby/metrics.go fallbackReasons). Call
+// it before fallbacks(), which creates the series it reads.
+func (l *lobbyLab) assertZeroInitialised(t *testing.T, reason string) {
+	t.Helper()
+	want := testutil.CollectAndCount(lobby.NewMetrics(prometheus.NewRegistry(), "mc-router", "mc_router").Fallbacks)
+	assert.Equal(t, want, testutil.CollectAndCount(l.lm.Fallbacks), "reason %q missing from fallbackReasons in lobby/metrics.go", reason)
+}
+
 func (l *lobbyLab) fallbacks(lobbyName, reason string) float64 {
 	return testutil.ToFloat64(l.lm.Fallbacks.WithLabelValues(lobbyName, reason))
 }
@@ -457,6 +466,7 @@ func TestWaitingLobbyFallbacks(t *testing.T) {
 			}
 			assert.Contains(t, l.joinOn(t, botHost, intentJoin, player), wakeKickText, "today's wake kick")
 			assert.True(t, l.woken(), "today's wake")
+			l.assertZeroInitialised(t, tc.reason)
 			assert.Equal(t, 1.0, l.fallbacks("waiting", tc.reason))
 			assert.Equal(t, 0.0, testutil.ToFloat64(l.lm.Routes.WithLabelValues("waiting")))
 			l.waiting.assertNoArrival(t)
