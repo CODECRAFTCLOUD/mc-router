@@ -706,3 +706,17 @@ func TestPassHolderUnderAttackGoesToWaitingLobby(t *testing.T) {
 	assert.True(t, l.woken())
 	assert.Equal(t, 1.0, l.challenges("passed"))
 }
+
+// R2-1: with only the bot lobby on, a pass holder under attack reaches the
+// server: the pass is read because the bot lobby could take the join.
+func TestPassHolderUnderAttackSkipsBotLobby(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{mitigation: true},
+		settings: `{"lobby":{"bot":true,"javaMaxProtocol":774,"botRatePerMinute":6}}`})
+	l.guard.ForceAttackForTest(botID)
+	pass, _ := json.Marshal(map[string]int64{"first": 1, "last": 1, "passUntil": l.clk.now().Add(10 * time.Minute).UnixMilli()})
+	require.NoError(t, l.mr.Set("rj:"+botID+":"+botSrc, string(pass)))
+
+	assert.Equal(t, backendHi, l.joinOn(t, botHost, intentJoin, "steve"))
+	l.botLobby.assertNoArrival(t)
+	assert.Equal(t, 1.0, l.challenges("passed"))
+}
