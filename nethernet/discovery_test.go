@@ -54,7 +54,7 @@ func b1Watch(t *testing.T, objs ...*core.Service) (*fake.Clientset, *RouteTable)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	rt := NewRouteTable()
-	require.NoError(t, WatchServices(ctx, client, b1Namespace, rt))
+	require.NoError(t, WatchServices(ctx, client, b1Namespace, rt, nil, ""))
 	return client, rt
 }
 
@@ -154,7 +154,7 @@ func TestDiscoveryOnlyWatchesItsNamespace(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	rt := NewRouteTable()
-	require.NoError(t, WatchServices(ctx, client, b1Namespace, rt))
+	require.NoError(t, WatchServices(ctx, client, b1Namespace, rt, nil, ""))
 	_, ok := rt.ByHost("survival.uniz.host")
 	assert.False(t, ok)
 }
@@ -210,7 +210,7 @@ func TestDiscoveryDropsNotReadyEndpoints(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	rt := NewRouteTable()
-	require.NoError(t, WatchServices(ctx, client, b1Namespace, rt))
+	require.NoError(t, WatchServices(ctx, client, b1Namespace, rt, nil, ""))
 	b1Eventually(t, func() bool {
 		return assert.ObjectsAreEqual([]netip.Addr{netip.MustParseAddr("10.244.3.19")}, b1PodIPs(rt))
 	}, "only the ready IPv4 endpoint counts")
@@ -267,7 +267,7 @@ func TestDiscoveryWarnsWhileACacheStaysUnsynced(t *testing.T) {
 	defer cancel()
 	rt := NewRouteTable()
 	done := make(chan error, 1)
-	go func() { done <- WatchServices(ctx, client, b1Namespace, rt) }()
+	go func() { done <- WatchServices(ctx, client, b1Namespace, rt, nil, "") }()
 
 	b1Eventually(t, func() bool { _, ok := rt.ByHost("survival.uniz.host"); return ok },
 		"the services handler applied its initial list")
@@ -304,4 +304,44 @@ func TestDiscoveryReadsMintAnnotation(t *testing.T) {
 	b, ok = rt.ByHost("other.uniz.host")
 	require.True(t, ok)
 	assert.False(t, b.Mint, `only "true" mints`)
+}
+
+func b1LobbyAnnotated(serverName, lobbyHost string) map[string]string {
+	ann := b1Published()
+	ann["nethernet.uniz.host/serverName"] = serverName
+	ann["uniz.host/waitingLobby"] = "on"
+	ann["uniz.host/lobbyHost"] = lobbyHost
+	return ann
+}
+
+// Spec N-m7: the lobby name is one more exact host of the server's own route,
+// and the per-host "lobby" flag is the comparison with Backend.LobbyHost.
+func TestLobbyHostRoutesToSameBackend(t *testing.T) {
+	_, rt := b1Watch(t, b1Service("mc-x", b1LobbyAnnotated("x.uniz.host", "X.lobby.uniz.host."), b1NNPort()))
+
+	own, ok := rt.ByHost("x.uniz.host")
+	require.True(t, ok)
+	viaLobby, ok := rt.ByHost("x.lobby.uniz.host")
+	require.True(t, ok, "the lobby name routes")
+	assert.Equal(t, own.ServerID, viaLobby.ServerID)
+	assert.Equal(t, "65f0c0ffee", viaLobby.ServerID)
+	assert.Equal(t, "x.lobby.uniz.host", viaLobby.LobbyHost, "stored normalized")
+	assert.Equal(t, "on", viaLobby.WaitingLobby)
+}
+
+// Spec I-5: hosts match exactly; an unknown lobby name has no route.
+func TestUnknownLobbyHostHasNoRoute(t *testing.T) {
+	_, rt := b1Watch(t, b1Service("mc-x", b1LobbyAnnotated("x.uniz.host", "x.lobby.uniz.host"), b1NNPort()))
+	_, ok := rt.ByHost("y.lobby.uniz.host")
+	assert.False(t, ok)
+}
+
+func TestWaitingLobbyAnnotationValues(t *testing.T) {
+	for v, want := range map[string]string{"on": "on", "maintenance": "maintenance", "": "", "yes": ""} {
+		ann := b1Published()
+		ann["uniz.host/waitingLobby"] = v
+		_, b, ok := backendOf(b1Service("mc-a", ann, b1NNPort()))
+		require.True(t, ok)
+		assert.Equal(t, want, b.WaitingLobby, "annotation %q", v)
+	}
 }

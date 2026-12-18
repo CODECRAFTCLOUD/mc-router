@@ -24,6 +24,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/itzg/mc-router/lobby"
 	"github.com/pires/go-proxyproto"
 	"github.com/sirupsen/logrus"
 )
@@ -124,6 +125,8 @@ type SignalOptions struct {
 	// Bot counts joins for bot-join detection, checks them under attack and
 	// shadow-checks joins to awake servers; nil = off, joins as before.
 	Bot *BotJoin
+	// Lobby routes joins to the waiting lobby (lobbyjoin.go); nil = off.
+	Lobby *LobbyHooks
 }
 
 // SignalServer answers NetherNet signaling: the server-list card (GET) and the
@@ -135,8 +138,11 @@ type SignalServer struct {
 	legacy  *connRateLimiter                                     // every legacy listener
 	wakes   *wakeLimiter
 	backoff wakeBackoffCache
-	hc      *http.Client
-	now     func() time.Time // for the rate limits; tests freeze it
+	// markerExempts allows one detector-exempt join per player and server per
+	// markerExemptWindow (markerHeld).
+	markerExempts *wakeLimiter
+	hc            *http.Client
+	now           func() time.Time // for the rate limits; tests freeze it
 	// answerRetry is the wait before the offer is forwarded again when the
 	// answer has no candidate at the pod address; tests shorten it.
 	answerRetry time.Duration
@@ -226,7 +232,7 @@ func (s *SignalServer) rememberedCard(serverID string) cardVersion {
 
 func NewSignalServer(o SignalOptions) *SignalServer {
 	s := &SignalServer{o: o, limiter: newConnRateLimiter(o.GlobalRate, o.PerIPRate), legacy: newConnRateLimiter(o.LegacyRate, 0),
-		wakes: newWakeLimiter(o.WakesPerPlayer, o.WakeWindow), backoff: wakeBackoffCache{ttl: o.WakeBackoff, byPort: map[int]cachedWake{}}, now: time.Now, answerRetry: time.Second}
+		wakes: newWakeLimiter(o.WakesPerPlayer, o.WakeWindow), markerExempts: newWakeLimiter(1, markerExemptWindow), backoff: wakeBackoffCache{ttl: o.WakeBackoff, byPort: map[int]cachedWake{}}, now: time.Now, answerRetry: time.Second}
 	s.getCert = o.GetCertificate
 	if s.getCert == nil && o.TLSCert != nil {
 		s.getCert = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return o.TLSCert, nil }
@@ -250,6 +256,11 @@ type join struct {
 	transport string // "tls" or "http", the metric label (spec §6.9); "" until the first byte is read
 	// unverified: under a bot attack, let through without signing keys (Ruling 6)
 	unverified bool
+	// who and whoErr are Verify's answer for this join, once verified (verify).
+	verified   bool
+	who        Identity
+	whoErr     error
+	lobbyTried bool // toLobby ran for this join
 }
 
 // ServeConn handles one connection accepted on localPort and closes it: one
@@ -485,12 +496,37 @@ func (j *join) serve(ctx context.Context) {
 		j.card(ctx, req, b)
 		return
 	}
-	checked, ok := j.botAttempt(ctx, body, b)
+	// The lobbies spec's Bedrock table, first match wins; a lobby route that
+	// fails a condition goes on down the table as today.
+	lobbyName := b.LobbyHost != "" && normalizeHost(req.Host) == b.LobbyHost
+	held := j.markerHeld(ctx, body, b)
+	checked, ok := j.botAttempt(ctx, body, b, j.uncounted(held, b))
 	if !ok {
 		return
 	}
-	if !s.ready(ctx, b) {
-		if _, ok := j.wake(ctx, req, body, b); !ok {
+	// A lobby-name arrival is exempt from the failure memory (ruling M14): the
+	// lobby's own send-back and drain target the lobby name.
+	if lobbyName && lobby.DecideBedrock(lobby.BedrockJoin{Annotation: b.WaitingLobby, LobbyName: true}) == lobby.Waiting &&
+		j.toLobby(ctx, req, body, b, true) {
+		if b.WaitingLobby == "on" {
+			go s.wakeBehind(b, j.who)
+		}
+		return
+	}
+	ready := s.ready(ctx, b)
+	if lobby.DecideBedrock(lobby.BedrockJoin{Annotation: b.WaitingLobby, Ready: ready}) == lobby.Waiting &&
+		j.toLobby(ctx, req, body, b, held) { // maintenance: no wake call
+		return
+	}
+	if !ready {
+		if _, outcome, ok := j.wake(ctx, req, body, b); !ok {
+			if outcome == holdTimeout {
+				if lobby.DecideBedrock(lobby.BedrockJoin{Annotation: b.WaitingLobby, HoldOutcome: holdTimeout}) == lobby.Waiting &&
+					j.toLobby(ctx, req, body, b, held) {
+					return
+				}
+				j.reply(http.StatusServiceUnavailable, nil, nil, "unavailable")
+			}
 			return
 		}
 		checked, j.unverified = true, false // the wake path verified the player
@@ -517,6 +553,7 @@ func (s *SignalServer) ready(ctx context.Context, b Backend) bool {
 // card forwards the server-list request to an awake server, or answers the
 // asleep card itself. It never wakes anything.
 func (j *join) card(ctx context.Context, req *http.Request, b Backend) {
+	j.s.countCardProtocol(req)
 	if j.s.ready(ctx, b) {
 		resp, body, err := j.s.forward(ctx, b, req, "", nil)
 		if err != nil {
@@ -555,21 +592,50 @@ func (j *join) card(ctx context.Context, req *http.Request, b Backend) {
 	j.reply(http.StatusOK, http.Header{"Content-Type": {"application/json"}}, card, "asleep_card")
 }
 
+// holdTimeout is wake's outcome when the API answered woken or booting and the
+// server was not ready when the hold ended.
+const holdTimeout = "timeout"
+
+// countCardProtocol counts a server-list GET whose ?protocol= is valid by
+// whether it is above Geyser's newest supported protocol, for the Geyser
+// update alert only: no protocol is kept per join (R5-m2).
+func (s *SignalServer) countCardProtocol(req *http.Request) {
+	v := queryCardVersion(req.URL.Query())
+	if v.Protocol == nil || *v.Protocol < 0 {
+		return
+	}
+	newest := 0
+	if s.o.Lobby != nil {
+		newest = s.o.Lobby.Settings().GeyserNewestProtocol
+	}
+	switch {
+	case newest == 0:
+		s.o.Metrics.cardProtocol("unknown")
+	case *v.Protocol > newest:
+		s.o.Metrics.cardProtocol("true")
+	default:
+		s.o.Metrics.cardProtocol("false")
+	}
+}
+
 // wake verifies the player, wakes the server through the API and holds the
-// join until the server is ready, all within WakeHold of the accept. It
-// answers the client itself when it returns false.
-func (j *join) wake(ctx context.Context, req *http.Request, offer []byte, b Backend) (Backend, bool) {
+// join until the server is ready, all within WakeHold of the accept. When it
+// returns false it has answered the client itself, except on holdTimeout,
+// which it counts and leaves to the caller (the waiting lobby, else 503). A
+// hold that runs out before the API's answer (the "timeout" outcome label
+// too) is answered here and returns "", so the caller never answers twice.
+func (j *join) wake(ctx context.Context, req *http.Request, offer []byte, b Backend) (Backend, string, bool) {
 	s := j.s
 	hold, cancel := context.WithDeadline(ctx, j.start.Add(s.o.WakeHold))
 	defer cancel()
-	refuse := func(status int, outcome string) (Backend, bool) {
+	refuse := func(status int, outcome string) (Backend, string, bool) {
 		s.o.Metrics.wakeHold(outcome)
 		result := "unavailable"
 		if status == http.StatusForbidden {
 			result = "forbidden"
 		}
 		j.reply(status, nil, nil, result)
-		return Backend{}, false
+		return Backend{}, "", false // answered: never holdTimeout, whatever the outcome label
 	}
 	if b.LegacyPort <= 0 { // the wake API is keyed by the pool port
 		return refuse(http.StatusServiceUnavailable, "no_legacy_port")
@@ -577,9 +643,8 @@ func (j *join) wake(ctx context.Context, req *http.Request, offer []byte, b Back
 	if s.o.Identity == nil {
 		return refuse(http.StatusForbidden, "identity_rejected")
 	}
-	// Verify ignores cancellation (a shared JWKS fetch, up to 10 s): it runs on
-	// the hold's clock, and the hold is checked again after it.
-	who, err := s.o.Identity.Verify(hold, string(offer))
+	// Verify runs on the hold's clock (verify), and the hold is checked again after it.
+	who, err := j.verify(ctx, offer)
 	if err != nil {
 		s.identityRefused(err, b.ServerID, "nethernet: join refused before wake")
 		return refuse(http.StatusForbidden, "identity_rejected")
@@ -590,25 +655,10 @@ func (j *join) wake(ctx context.Context, req *http.Request, offer []byte, b Back
 	if hold.Err() != nil {
 		return refuse(http.StatusServiceUnavailable, "timeout")
 	}
-	res, cached := s.backoff.get(b.LegacyPort, s.now()) // err is nil here: Verify passed
-	if !cached {
-		at, ok := s.wakes.reserve(who.XUID, s.now())
-		if !ok {
-			logrus.WithFields(logrus.Fields{"serverId": b.ServerID, "xuid": who.XUID}).Warn("nethernet: player wake limit reached")
-			return refuse(http.StatusServiceUnavailable, "player_limit")
-		}
-		res, err = s.o.Waker.Wake(hold, b.LegacyPort, who)
-		// Only a clear answer (not woken) hands the wake back and is cached. On
-		// another failure (timeout, non-200, a hang-up) the API may still have
-		// woken the server, so the wake stays counted (Ruling C-1) and the next
-		// join asks again. A dial failure never reached the API, so it hands the
-		// wake back but caches nothing (Ruling C-6).
-		if err == nil && !res.Woken {
-			s.wakes.release(who.XUID, at)
-			s.backoff.put(b.LegacyPort, cachedWake{at: s.now(), res: res})
-		} else if wakeNotSent(err) {
-			s.wakes.release(who.XUID, at)
-		}
+	res, cached, limited, err := s.callWake(hold, b, who)
+	if limited {
+		logrus.WithFields(logrus.Fields{"serverId": b.ServerID, "xuid": who.XUID}).Warn("nethernet: player wake limit reached")
+		return refuse(http.StatusServiceUnavailable, "player_limit")
 	}
 	if err != nil && ctx.Err() != nil { // the player hung up during the API call
 		return refuse(http.StatusServiceUnavailable, "cancelled")
@@ -627,17 +677,44 @@ func (j *join) wake(ctx context.Context, req *http.Request, offer []byte, b Back
 	for {
 		if fresh, ok := s.route(req.Host, j.localPort); ok && s.ready(hold, fresh) {
 			s.o.Metrics.wakeHold("ready")
-			return fresh, true
+			return fresh, "ready", true
 		}
 		select {
 		case <-hold.Done():
 			if ctx.Err() != nil { // the player hung up, not a slow boot
 				return refuse(http.StatusServiceUnavailable, "cancelled")
 			}
-			return refuse(http.StatusServiceUnavailable, "timeout")
+			s.o.Metrics.wakeHold(holdTimeout)
+			return Backend{}, holdTimeout, false
 		case <-tick.C:
 		}
 	}
+}
+
+// callWake asks the API to wake b for who, unless the port's backoff cache
+// holds a recent answer. limited: the player's wake limit was reached and the
+// API was not asked.
+func (s *SignalServer) callWake(ctx context.Context, b Backend, who Identity) (res WakeResult, cached, limited bool, err error) {
+	if res, cached = s.backoff.get(b.LegacyPort, s.now()); cached {
+		return res, true, false, nil
+	}
+	at, ok := s.wakes.reserve(who.XUID, s.now())
+	if !ok {
+		return WakeResult{}, false, true, nil
+	}
+	res, err = s.o.Waker.Wake(ctx, b.LegacyPort, who)
+	// Only a clear answer (not woken) hands the wake back and is cached. On
+	// another failure (timeout, non-200, a hang-up) the API may still have
+	// woken the server, so the wake stays counted (Ruling C-1) and the next
+	// join asks again. A dial failure never reached the API, so it hands the
+	// wake back but caches nothing (Ruling C-6).
+	if err == nil && !res.Woken {
+		s.wakes.release(who.XUID, at)
+		s.backoff.put(b.LegacyPort, cachedWake{at: s.now(), res: res})
+	} else if wakeNotSent(err) {
+		s.wakes.release(who.XUID, at)
+	}
+	return res, false, false, err
 }
 
 // answer forwards the offer, registers the session with the relay and returns

@@ -80,9 +80,10 @@ func shadowResult(err error) string {
 // stayed open at least knownGoodSession, its server mints now (its current
 // route, so a revoke during the session stops the mint) and its source may be
 // known-good. A session that overlapped an attack never mints (DEVIATIONS
-// #1961). The attack check and the store write run off the caller's lock.
+// #1961), and a lobby session never does (spec I-23). The attack check and
+// the store write run off the caller's lock.
 func (b *BotJoin) mint(s Session, bound bool, created time.Time) {
-	if b == nil || !bound || s.ServerID == "" || time.Since(created) < knownGoodSession || !b.routes.mints(s.ServerID) {
+	if b == nil || !bound || s.Lobby || s.ServerID == "" || time.Since(created) < knownGoodSession || !b.routes.mints(s.ServerID) {
 		return
 	}
 	src, ok := botguard.Source(s.SignalIP, s.SignalIPTrusted)
@@ -104,18 +105,22 @@ func (b *BotJoin) mint(s Session, bound bool, created time.Time) {
 // botAttempt counts one POST /v1/join for a routed server and, under attack while
 // the bedrock profile filters, checks it. It answers the client itself and
 // returns false when the join is refused; checked is true when Verify already
-// ran (no shadow check is then needed).
-func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend) (checked, ok bool) {
+// ran (no shadow check is then needed). An uncounted join (its player holds a
+// waiting marker, spec N-1; at most one a minute) is kept out of the detector
+// but is checked as any other.
+func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend, uncounted bool) (checked, ok bool) {
 	bot, s := j.s.o.Bot, j.s
 	id := b.ServerID
 	if bot == nil || id == "" {
 		return false, true
 	}
-	if j.localPort != s.o.SignalPort {
+	switch {
+	case j.localPort != s.o.SignalPort:
 		// Ruling 5: every legacy join comes from the relay's address, so it is
 		// counted for the legacy-rate alert but never fed to the detector.
 		bot.Metrics.JoinAttempts.WithLabelValues(id, "unknown", "legacy").Inc()
-	} else {
+	case uncounted: // the detector only: a crowd released from the waiting lobby is not a join burst
+	default:
 		key, canKnow := botguard.Source(j.src, j.trusted)
 		known := false
 		if canKnow {
@@ -141,13 +146,7 @@ func (j *join) botAttempt(ctx context.Context, offer []byte, b Backend) (checked
 // account per server. Missing signing keys and store errors let it through.
 func (j *join) verifyUnderAttack(ctx context.Context, offer []byte, id string) bool {
 	s, bot := j.s, j.s.o.Bot
-	var who Identity
-	err := ErrNoSigningKeys
-	if s.o.Identity != nil {
-		hold, cancel := context.WithDeadline(ctx, j.start.Add(s.o.WakeHold))
-		who, err = s.o.Identity.Verify(hold, string(offer))
-		cancel()
-	}
+	who, err := j.verify(ctx, offer)
 	switch {
 	case errors.Is(err, ErrNoSigningKeys): // Ruling 6: fail open, alerted on
 		j.unverified = true // counted by answer once the join is really let through

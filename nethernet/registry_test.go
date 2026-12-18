@@ -142,3 +142,51 @@ func TestRedisRegistryKeys(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "2c69:QXyz", got)
 }
+
+func TestRegistrySessionRoundTripsLobbyFields(t *testing.T) {
+	s := testSession
+	s.Lobby, s.XUID, s.Reached, s.Exempt = true, "2535400000000001", true, true
+	for _, tc := range registryCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, tc.reg.PutSession(t.Context(), "2c69:QXyz", s, time.Minute))
+			got, ok, err := tc.reg.GetSession(t.Context(), "2c69:QXyz")
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, s, got)
+		})
+	}
+}
+
+// A session an older router wrote has none of the lobby fields: not a lobby session.
+func TestRegistryOldSessionIsNotALobbySession(t *testing.T) {
+	mr := miniredis.RunT(t)
+	reg := newTestRedisRegistry(t, mr.Addr())
+	require.NoError(t, mr.Set("nn:sess:2c69:QXyz", `{"serverId":"srv-1","target":"10.0.0.3:19140","icePwd":"`+testPwd+
+		`","signalIp":"198.51.100.7","signalIpTrusted":true,"createdAt":"2026-10-14T01:02:03.000004Z"}`))
+	got, ok, err := reg.GetSession(t.Context(), "2c69:QXyz")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, testSession, got)
+	assert.False(t, got.Lobby)
+	assert.False(t, got.Reached)
+}
+
+func TestRegistryReachedFlag(t *testing.T) {
+	for _, tc := range registryCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			reached, err := tc.reg.Reached(ctx, "2c69:QXyz")
+			require.NoError(t, err)
+			assert.False(t, reached)
+			require.NoError(t, tc.reg.MarkReached(ctx, "2c69:QXyz", 10*time.Second))
+			require.NoError(t, tc.reg.PutSession(ctx, "2c69:QXyz", testSession, time.Minute), "a session write leaves the flag")
+			reached, err = tc.reg.Reached(ctx, "2c69:QXyz")
+			require.NoError(t, err)
+			assert.True(t, reached)
+			tc.advance(11 * time.Second)
+			reached, err = tc.reg.Reached(ctx, "2c69:QXyz")
+			require.NoError(t, err)
+			assert.False(t, reached, "the flag expires")
+		})
+	}
+}

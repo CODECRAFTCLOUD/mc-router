@@ -32,7 +32,12 @@ const (
 	// AnnotationKnownGoodMint is "true" on the Services of servers whose owner
 	// has topped up real money: only their sessions add known-good sources.
 	AnnotationKnownGoodMint = "uniz.host/knownGoodMint"
-	nethernetPortName       = "nethernet"
+	// AnnotationWaitingLobby is "on", "maintenance" or absent (the lobbies
+	// spec's New contracts); AnnotationLobbyHost is the server's lobby name,
+	// <slug>.lobby.uniz.host, one more exact host of its route.
+	AnnotationWaitingLobby = "uniz.host/waitingLobby"
+	AnnotationLobbyHost    = "uniz.host/lobbyHost"
+	nethernetPortName      = "nethernet"
 )
 
 // syncWarnEvery spaces the startup warnings that name an unsynced informer
@@ -48,19 +53,23 @@ var syncWarnTicks = func() (<-chan time.Time, func()) {
 type serviceRoutes struct {
 	mu       sync.Mutex // one apply at a time, so the last apply reads the newest caches
 	table    *RouteTable
+	lobby    *LobbyTable // nil: no lobby is looked for
+	lobbySvc string      // the waiting lobby's Service name
 	services corelisters.ServiceLister
 	slices   discoverylisters.EndpointSliceLister
 }
 
 // WatchServices keeps t in step with the annotated Services in namespace and
-// their EndpointSlices (for the pod IPs). It returns once both event handlers
-// have applied the initial lists, so the table is full; the watches run until
-// ctx ends. While a cache stays unsynced it warns every syncWarnEvery.
-func WatchServices(ctx context.Context, client kubernetes.Interface, namespace string, t *RouteTable) error {
+// their EndpointSlices (for the pod IPs), and lobby with the Service named
+// lobbyService (never a route; lobby nil looks for none). It returns once both
+// event handlers have applied the initial lists, so the tables are full; the
+// watches run until ctx ends. While a cache stays unsynced it warns every
+// syncWarnEvery.
+func WatchServices(ctx context.Context, client kubernetes.Interface, namespace string, t *RouteTable, lobby *LobbyTable, lobbyService string) error {
 	factory := informers.NewSharedInformerFactoryWithOptions(client, 0, informers.WithNamespace(namespace))
 	svcInformer := factory.Core().V1().Services()
 	sliceInformer := factory.Discovery().V1().EndpointSlices()
-	r := &serviceRoutes{table: t, services: svcInformer.Lister(), slices: sliceInformer.Lister()}
+	r := &serviceRoutes{table: t, lobby: lobby, lobbySvc: lobbyService, services: svcInformer.Lister(), slices: sliceInformer.Lister()}
 
 	svcReg, err := svcInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(obj any) { r.applyKey(obj) },
@@ -138,6 +147,15 @@ func (r *serviceRoutes) apply(namespace, name string) {
 	defer r.mu.Unlock()
 	key := namespace + "/" + name
 	svc, err := r.services.Services(namespace).Get(name)
+	if r.lobby != nil && name == r.lobbySvc {
+		lb, ok := LobbyBackend{}, false
+		if err == nil {
+			lb, ok = lobbyBackendOf(svc)
+			lb.PodIPs = r.readyPodIPs(namespace, name)
+		}
+		r.lobby.set(lb, ok)
+		return
+	}
 	if err != nil {
 		r.table.Remove(key)
 		return
@@ -194,6 +212,14 @@ func backendOf(svc *core.Service) ([]string, Backend, bool) {
 	if len(hosts) == 0 {
 		return nil, Backend{}, false
 	}
+	lobbyHost := normalizeHost(ann[AnnotationLobbyHost])
+	if lobbyHost != "" {
+		hosts = append(hosts, lobbyHost)
+	}
+	waiting := ann[AnnotationWaitingLobby]
+	if waiting != "on" && waiting != "maintenance" {
+		waiting = ""
+	}
 	ip, err := netip.ParseAddr(svc.Spec.ClusterIP)
 	if err != nil {
 		return nil, Backend{}, false
@@ -207,12 +233,36 @@ func backendOf(svc *core.Service) ([]string, Backend, bool) {
 			legacy = 0
 		}
 		return hosts, Backend{
-			ServerID:   ann[AnnotationServerID],
-			Addr:       netip.AddrPortFrom(ip, uint16(p.Port)),
-			LegacyPort: legacy,
-			AsleepMOTD: ann[AnnotationAsleepMOTD],
-			Mint:       ann[AnnotationKnownGoodMint] == "true",
+			ServerID:     ann[AnnotationServerID],
+			Addr:         netip.AddrPortFrom(ip, uint16(p.Port)),
+			LegacyPort:   legacy,
+			AsleepMOTD:   ann[AnnotationAsleepMOTD],
+			Mint:         ann[AnnotationKnownGoodMint] == "true",
+			WaitingLobby: waiting,
+			LobbyHost:    lobbyHost,
 		}, true
 	}
 	return nil, Backend{}, false
+}
+
+// lobbyBackendOf reads the lobby Service's two ports on its ClusterIP; both
+// are needed.
+func lobbyBackendOf(svc *core.Service) (LobbyBackend, bool) {
+	ip, err := netip.ParseAddr(svc.Spec.ClusterIP)
+	if err != nil {
+		return LobbyBackend{}, false
+	}
+	var lb LobbyBackend
+	for _, p := range svc.Spec.Ports {
+		if p.Port <= 0 || p.Port > 65535 {
+			continue
+		}
+		switch p.Name {
+		case lobbyJavaPortName:
+			lb.Java = netip.AddrPortFrom(ip, uint16(p.Port))
+		case lobbySignalPortName:
+			lb.Signal = netip.AddrPortFrom(ip, uint16(p.Port))
+		}
+	}
+	return lb, lb.Java.IsValid() && lb.Signal.IsValid()
 }

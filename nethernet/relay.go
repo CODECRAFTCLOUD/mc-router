@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/itzg/mc-router/botguard"
+	"github.com/itzg/mc-router/lobby"
 	"github.com/sirupsen/logrus"
 )
 
@@ -58,7 +60,15 @@ type RelayOptions struct {
 	Sockets []*net.UDPConn
 	Metrics *Metrics
 	Bot     *BotJoin // mints known-good sources when sessions end; nil = off
+	// Lobby keeps the waiting-lobby keys of lobby sessions and remembers their
+	// failures; nil = no lobby work.
+	Lobby *LobbyHooks
 }
+
+// lobbyReachedBytesBedrock is how many bytes the lobby sends a client before
+// its session "reached the game" (chunk data; a refused login sends a few KB).
+// Retuned from the lab in task 15.
+const lobbyReachedBytesBedrock = 64 << 10
 
 // ipServer is the per-IP cap's key.
 type ipServer struct {
@@ -83,6 +93,14 @@ type relaySession struct {
 	publishing, republish bool           // guarded by Relay.mu
 	published             netip.AddrPort // the address in nn:client; owned by the one publish in flight
 	shadow                string         // the stage-1 shadow identity result, "" until it lands; guarded by Relay.mu
+
+	// A lobby session's bytes to the client, and whether they passed
+	// lobbyReachedBytesBedrock here or on the replica it was adopted from.
+	toClient atomic.Int64
+	reached  atomic.Bool
+	// The waiting lobby's health epoch, on this replica's checker, when the
+	// session first bound here (adopted or not). Guarded by Relay.mu.
+	bindEpoch uint64
 }
 
 // Relay forwards one public UDP port to many BDS pods. A client address binds
@@ -441,11 +459,14 @@ func (r *Relay) bind(via *net.UDPConn, client netip.AddrPort, pair string, s Ses
 		return nil, "dial_failed"
 	}
 	rs.upstream = up
+	if s.Lobby && r.opt.Lobby != nil {
+		rs.bindEpoch = r.opt.Lobby.Epoch()
+	}
 	rs.lastSeen.Store(r.since())
 	rs.client, rs.out = client, via
 	r.byClient[client] = rs
-	r.opt.Metrics.session(s.ServerID, "signaled", -1)
-	r.opt.Metrics.session(s.ServerID, "bound", 1)
+	r.opt.Metrics.session(s.ServerID, "signaled", s.Lobby, -1)
+	r.opt.Metrics.session(s.ServerID, "bound", s.Lobby, 1)
 	go r.pipeUpstream(rs)
 	return rs, ""
 }
@@ -462,17 +483,18 @@ func (r *Relay) addLocked(pair string, s Session) *relaySession {
 	// that, with lastSeen and lastShared on r.epoch, a wall-clock step on this
 	// replica never reaps or keeps a session.
 	rs := &relaySession{pair: pair, s: s, created: now.Add(-now.Sub(s.CreatedAt))}
+	rs.reached.Store(s.Reached)
 	r.byPair[pair] = rs
 	r.perServer[s.ServerID]++
-	r.opt.Metrics.session(s.ServerID, "signaled", 1)
+	r.opt.Metrics.session(s.ServerID, "signaled", s.Lobby, 1)
 	return rs
 }
 
-// queuePublish writes rs's binding to the shared registry on a worker. Writes
-// are coalesced: at most one in flight per session, and it carries the latest
-// address. Never blocks.
+// queuePublish writes rs's binding to the shared registry on a worker, and
+// refreshes a lobby session's keys. Writes are coalesced: at most one in
+// flight per session, and it carries the latest address. Never blocks.
 func (r *Relay) queuePublish(rs *relaySession) {
-	if r.shared == nil {
+	if r.shared == nil && !r.lobbyWork(rs) {
 		return
 	}
 	rs.lastShared.Store(r.since())
@@ -492,20 +514,39 @@ func (r *Relay) queuePublish(rs *relaySession) {
 }
 
 // publish writes client->pair and refreshes the session to the active TTL,
-// deleting the key of the address the session left. Worker only.
+// deleting the key of the address the session left; for a lobby session it
+// also refreshes the waiting marker and the XUID record (only a bound session
+// publishes, so only the replica that binds it keeps them). Worker only.
 func (r *Relay) publish(ctx context.Context, rs *relaySession) {
 	ttl := r.opt.IdleTimeout
 	for {
 		r.mu.Lock()
 		client, live := rs.client, r.byPair[rs.pair] == rs
 		r.mu.Unlock()
-		if live && client.IsValid() {
+		if live && client.IsValid() && r.shared != nil {
 			if rs.published.IsValid() && rs.published != client {
 				r.sharedCall(ctx, "delete client", func(ctx context.Context) error { return r.shared.DeleteClient(ctx, rs.published) })
 			}
+			if rs.s.Lobby && !rs.reached.Load() {
+				// another replica's copy may have reached (review Q-1): adopt its
+				// flag, so this copy refreshes it if the client moves here
+				var set bool
+				r.sharedCall(ctx, "get reached", func(ctx context.Context) (err error) { set, err = r.shared.Reached(ctx, rs.pair); return err })
+				if set {
+					rs.reached.Store(true)
+				}
+			}
+			s := rs.s
+			s.Reached = rs.reached.Load()
 			r.sharedCall(ctx, "bind client", func(ctx context.Context) error { return r.shared.BindClient(ctx, client, rs.pair, ttl) })
-			r.sharedCall(ctx, "refresh session", func(ctx context.Context) error { return r.shared.PutSession(ctx, rs.pair, rs.s, ttl) })
+			r.sharedCall(ctx, "refresh session", func(ctx context.Context) error { return r.shared.PutSession(ctx, rs.pair, s, ttl) })
+			if s.Reached {
+				r.sharedCall(ctx, "mark reached", func(ctx context.Context) error { return r.shared.MarkReached(ctx, rs.pair, r.reachedTTL()) })
+			}
 			rs.published = client
+		}
+		if live && client.IsValid() && r.lobbyWork(rs) {
+			r.refreshLobby(ctx, rs.s)
 		}
 		r.mu.Lock()
 		again := rs.republish
@@ -553,6 +594,8 @@ func (r *Relay) pipeUpstream(rs *relaySession) {
 		r.mu.Unlock()
 		if _, err := out.WriteToUDPAddrPort(buf[:n], client); err != nil {
 			logrus.WithError(err).Debug("nethernet relay: client write failed")
+		} else if rs.s.Lobby && rs.toClient.Add(int64(n)) > lobbyReachedBytesBedrock && rs.reached.CompareAndSwap(false, true) {
+			r.queuePublish(rs) // at once: a replica that adopts the session later must see it reached
 		}
 	}
 }
@@ -643,6 +686,9 @@ func (r *Relay) dropLocked(pair string, rs *relaySession) {
 		r.opt.Metrics.verifyShadow(rs.shadow, bound)
 	}
 	r.opt.Bot.mint(rs.s, bound, rs.created)
+	if bound && r.lobbyWork(rs) {
+		go r.endLobby(pair, rs.s, rs.reached.Load(), rs.bindEpoch)
+	}
 	r.releaseIPLocked(rs)
 	if r.byClient[rs.client] == rs {
 		delete(r.byClient, rs.client)
@@ -651,11 +697,81 @@ func (r *Relay) dropLocked(pair string, rs *relaySession) {
 		delete(r.perServer, rs.s.ServerID)
 	}
 	if rs.upstream == nil {
-		r.opt.Metrics.session(rs.s.ServerID, "signaled", -1)
+		r.opt.Metrics.session(rs.s.ServerID, "signaled", rs.s.Lobby, -1)
 		return
 	}
 	_ = rs.upstream.Close()
-	r.opt.Metrics.session(rs.s.ServerID, "bound", -1)
+	r.opt.Metrics.session(rs.s.ServerID, "bound", rs.s.Lobby, -1)
+}
+
+// reachedTTL is how long the shared reached flag outlives the reached copy's
+// last refresh, sized to the latest moment another replica's copy of the same
+// session can still be judged (review R-1): the two flows of one client end
+// together, so that copy's last datagram comes at most IdleTimeout/2 after the
+// last refresh (a copy refreshes every IdleTimeout/2 of traffic), its reap at
+// most IdleTimeout plus half a tick (IdleTimeout/2) later, and its judgement
+// after the EndLobbyKeys call (at most 0.5 s), the next health check (at most
+// CheckEvery + CheckTimeout) and the flag read (registryTimeout); 5 s covers the
+// call, the read and scheduling jitter (review Q-2): 72 s with the default 30 s
+// IdleTimeout. HardReap is 0 (off) by default, so a session's age bounds
+// nothing and the flag cannot be sized from it.
+func (r *Relay) reachedTTL() time.Duration {
+	return 2*r.opt.IdleTimeout + lobby.CheckEvery + lobby.CheckTimeout + 5*time.Second
+}
+
+// reachedElsewhere reports whether the shared reached flag is set: another
+// flow of the same pair, bound on another replica, carried the session to the
+// game. A registry that cannot be read answers true, so no failure is written
+// on a guess; with no shared registry there is no elsewhere.
+func (r *Relay) reachedElsewhere(ctx context.Context, pair string) bool {
+	if r.shared == nil {
+		return false
+	}
+	sctx, cancel := context.WithTimeout(ctx, registryTimeout)
+	defer cancel()
+	reached, err := r.shared.Reached(sctx, pair)
+	if err != nil {
+		r.sharedError("get reached", err, logrus.DebugLevel)
+		return true
+	}
+	return reached
+}
+
+// lobbyWork reports whether rs is a lobby session this relay keeps keys for.
+func (r *Relay) lobbyWork(rs *relaySession) bool { return rs.s.Lobby && r.opt.Lobby != nil }
+
+// refreshLobby keeps an open lobby session's waiting marker and XUID record
+// alive; a marker the store lost is written again (ruling R-3). Store errors
+// are the store's to count and log.
+func (r *Relay) refreshLobby(ctx context.Context, s Session) {
+	st, pk := r.opt.Lobby.Store, botguard.BedrockPlayerKey(s.XUID)
+	if err := st.RefreshLobbyKeys(ctx, s.ServerID, pk, s.XUID); errors.Is(err, botguard.ErrWaitingMarkerLost) {
+		_ = st.PutWaitingMarker(ctx, s.ServerID, pk, time.Now())
+	}
+}
+
+// endLobby runs when a lobby session bound here ends: its keys get their
+// grace, and a session that neither reached the game nor followed the lobby's
+// own transfer is a failure, judged on the next health check (ruling M5): only
+// a passing check with the epoch the session bound under here writes the
+// failure memory. With the checker stopped (shutdown), the wait ends unhealthy
+// and nothing is written.
+func (r *Relay) endLobby(pair string, s Session, reached bool, bindEpoch uint64) {
+	h, pk := r.opt.Lobby, botguard.BedrockPlayerKey(s.XUID)
+	ctx, cancel := context.WithTimeout(context.Background(), lobby.CheckEvery+2*lobby.CheckTimeout)
+	defer cancel()
+	_ = h.Store.EndLobbyKeys(ctx, s.ServerID, pk, s.XUID)
+	if reached || s.Exempt {
+		return
+	}
+	healthy, epoch := h.AfterNextCheck(ctx)
+	if !healthy || epoch != bindEpoch || r.reachedElsewhere(ctx, pair) {
+		return
+	}
+	if h.Store.MarkLobbyFailed(context.Background(), s.ServerID, pk) == nil {
+		h.Metrics.FailWrites.WithLabelValues("waiting").Inc()
+		logrus.WithFields(logrus.Fields{"serverId": s.ServerID, "xuid": s.XUID}).Info("nethernet relay: lobby session ended before the game: failure memory written")
+	}
 }
 
 func (r *Relay) sharedError(op string, err error, level logrus.Level) {
