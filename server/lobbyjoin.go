@@ -137,13 +137,14 @@ func (c *Connector) guardJoin(j *join) (proceed, handedOver bool, awake *bool) {
 	uncounted := j.held && c.lobby.exempts.first(j.serverID+":"+botguard.JavaPlayerKey(j.src, j.name), c.bot.now())
 	j.challenged = c.bot.admit(c.ctx, j.serverID, j.src, j.name, j.srcOK, uncounted) == challenged
 	if j.challenged && j.annotation != "" {
-		// Only a join the bot lobby could take reads the pass first: a pass
-		// holder must reach the server, not the bot lobby again. Everywhere
-		// else today's challenge decides the pass with its one read.
-		if on, _ := c.bot.guard.Lobby().On(botguard.LobbyBot, j.serverID); on {
+		// Only a join a lobby could take reads the pass first: a pass holder
+		// is admitted (the waiting lobby, or the server; never the bot lobby
+		// again). With every lobby off, today's challenge decides the pass
+		// with its one read (ruling N-1).
+		if botOn, _ := c.bot.guard.Lobby().On(botguard.LobbyBot, j.serverID); waitingOn || botOn {
 			held, err := c.bot.store.RejoinPassHeld(c.ctx, j.serverID, j.src, c.bot.now())
 			switch {
-			case err != nil: // never an admit, never the bot lobby
+			case err != nil: // never an admit, never a lobby
 				return c.bot.challenge(c.ctx, j.front, j.serverID, j.src, j.name, j.protocol), false, nil
 			case held:
 				c.bot.m.BotChallenge.WithLabelValues(j.serverID, "passed").Inc()

@@ -612,23 +612,28 @@ func rjReads(log []string) int {
 	return n
 }
 
-// I-1: with the bot lobby unable to take the join, a challenged join reads the
-// rejoin state once, inside today's challenge, as base 890357f did; an error
-// injected on a second read never fires, so the join gets the attack kick.
-func TestChallengedJoinReadsRejoinOnceWithoutBotLobby(t *testing.T) {
-	cases := map[string]lobbyLabOpts{
-		"unannotated":             {annotation: "-"},
-		"annotated, every off":    {settings: `{"lobby":{}}`},
-		"annotated, waiting only": {settings: `{"lobby":{"javaWaiting":true,"javaMaxProtocol":774}}`},
+// I-1, N-1: with every lobby off, a challenged join reads the rejoin state
+// once, inside today's challenge, as base 890357f did; an error injected on a
+// second read never fires, so the join gets the attack kick. With the waiting
+// lobby on, the pass read comes first, and its error is today's challenge.
+func TestChallengedJoinRejoinReads(t *testing.T) {
+	cases := map[string]struct {
+		o           lobbyLabOpts
+		fail, reads int // the rj: read that errors, and the reads made
+	}{
+		"unannotated":             {o: lobbyLabOpts{annotation: "-"}, fail: 2, reads: 1},
+		"annotated, every off":    {o: lobbyLabOpts{settings: `{"lobby":{}}`}, fail: 2, reads: 1},
+		"annotated, waiting only": {o: lobbyLabOpts{settings: `{"lobby":{"javaWaiting":true,"javaMaxProtocol":774}}`}, fail: 1, reads: 2},
 	}
-	for name, o := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			o := tc.o
 			o.bot = botLabOpts{mitigation: true}
 			l := newLobbyLab(t, o)
 			l.guard.ForceAttackForTest(botID)
-			log := storeLog(l.mr, 2)
+			log := storeLog(l.mr, tc.fail)
 			assertAttackKick(t, l.joinOn(t, botHost, intentJoin, "steve"))
-			assert.Equal(t, 1, rjReads(log()), "one rejoin read: %v", log())
+			assert.Equal(t, tc.reads, rjReads(log()), "rejoin reads: %v", log())
 			assert.Equal(t, int32(0), l.dialed.Load(), "the bot never reaches the customer's backend")
 			assert.Equal(t, 1.0, l.challenges("kicked"))
 		})
@@ -685,4 +690,19 @@ func TestAnnotatedRouteWithEverySwitchOffIsToday(t *testing.T) {
 			}, 2*time.Second, 20*time.Millisecond)
 		})
 	}
+}
+
+// N-1: under attack, a pass holder on a route whose Java waiting lobby is on
+// and bot lobby off is admitted, so it takes the waiting lobby as any player.
+func TestPassHolderUnderAttackGoesToWaitingLobby(t *testing.T) {
+	l := newLobbyLab(t, lobbyLabOpts{bot: botLabOpts{mitigation: true, asleep: true},
+		settings: `{"lobby":{"javaWaiting":true,"javaMaxProtocol":774}}`})
+	l.routes.SetWakeConfig(botHost, "", []string{"steve"})
+	l.guard.ForceAttackForTest(botID)
+	pass, _ := json.Marshal(map[string]int64{"first": 1, "last": 1, "passUntil": l.clk.now().Add(10 * time.Minute).UnixMilli()})
+	require.NoError(t, l.mr.Set("rj:"+botID+":"+botSrc, string(pass)))
+
+	assert.Equal(t, waitingHi, l.joinOn(t, botHost, intentJoin, "steve"))
+	assert.True(t, l.woken())
+	assert.Equal(t, 1.0, l.challenges("passed"))
 }
