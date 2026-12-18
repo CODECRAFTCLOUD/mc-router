@@ -54,7 +54,7 @@ func TestDecodeSettingsLobbyNulls(t *testing.T) {
 	s, rejected, err := decodeSettings(withLobby(`{"javaWaiting":true,"bedrockWaiting":true,"bot":true,
 		"javaMaxProtocol":null,"botRatePerMinute":null,"canaryServerIds":null,"geyserNewestProtocol":null}`), base, base)
 	require.NoError(t, err)
-	assert.Empty(t, rejected)
+	assert.Equal(t, []string{"lobby.javaMaxProtocol"}, rejected, "only the bot switch makes a null a rejection (M-1)")
 	assert.False(t, s.Lobby.JavaWaiting)
 	assert.False(t, s.Lobby.Bot)
 	assert.True(t, s.Lobby.BedrockWaiting)
@@ -154,7 +154,7 @@ func TestDecodeSettingsCanaryListWithNoUsableIDTurnsLobbiesOff(t *testing.T) {
 		assert.Equal(t, LobbySettings{}, s.Lobby, list)
 		assert.Contains(t, rejected, "lobby.canaryServerIds", list)
 	}
-	s, rejected, err := decodeSettings(withLobby(`{"bot":true,"botRatePerMinute":6,"canaryServerIds":[]}`), base, base)
+	s, rejected, err := decodeSettings(withLobby(`{"bot":true,"botRatePerMinute":6,"javaMaxProtocol":774,"canaryServerIds":[]}`), base, base)
 	require.NoError(t, err)
 	assert.True(t, s.Lobby.Bot, "an empty list is every server")
 	assert.Empty(t, rejected)
@@ -182,13 +182,13 @@ func TestDecodeSettingsGarbageLobbyTurnsLobbiesOffAndKeepsTheRest(t *testing.T) 
 
 func TestGuardGarbageLobbyKeepsEveryOtherField(t *testing.T) {
 	f, mr := newGuard(t)
-	require.NoError(t, mr.Set("settings", string(withLobby(`{"bot":true,"botRatePerMinute":6}`))))
+	require.NoError(t, mr.Set("settings", string(withLobby(`{"bot":true,"botRatePerMinute":6,"javaMaxProtocol":774}`))))
 	f.g.poll(t.Context())
 	require.True(t, f.g.Lobby().Bot)
 	require.NoError(t, mr.Set("settings", todayShape))
 	f.g.poll(t.Context())
 	today := f.g.Settings()
-	require.NoError(t, mr.Set("settings", string(withLobby(`{"bot":true,"botRatePerMinute":6}`))))
+	require.NoError(t, mr.Set("settings", string(withLobby(`{"bot":true,"botRatePerMinute":6,"javaMaxProtocol":774}`))))
 	f.g.poll(t.Context())
 	require.NoError(t, mr.Set("settings", string(withLobby(`"garbage"`))))
 	f.g.poll(t.Context())
@@ -210,4 +210,24 @@ func TestOnSettingsKeepsEverySubscriber(t *testing.T) {
 	require.Len(t, second, 2)
 	assert.True(t, first[1].Lobby.Bot)
 	assert.True(t, second[1].Lobby.Bot)
+}
+
+// M-1: the bot lobby checks the Java version too, so without javaMaxProtocol it
+// is dead: the switch reads off and the field counts as rejected, once.
+func TestBotLobbyNeedsJavaMaxProtocol(t *testing.T) {
+	base := LegacySettings(false, false, 6, 5, 500, 20)
+	for _, max := range []string{``, `,"javaMaxProtocol":null`, `,"javaMaxProtocol":765`} {
+		s, rejected, err := decodeSettings(withLobby(`{"bot":true,"botRatePerMinute":6`+max+`}`), base, base)
+		require.NoError(t, err)
+		assert.False(t, s.Lobby.Bot, max)
+		assert.Equal(t, []string{"lobby.javaMaxProtocol"}, rejected, max)
+	}
+	s, rejected, err := decodeSettings(withLobby(`{"bot":true,"botRatePerMinute":6,"javaMaxProtocol":774}`), base, base)
+	require.NoError(t, err)
+	assert.True(t, s.Lobby.Bot)
+	assert.Empty(t, rejected)
+	s, rejected, err = decodeSettings(withLobby(`{"javaWaiting":true}`), base, base)
+	require.NoError(t, err)
+	assert.False(t, s.Lobby.JavaWaiting)
+	assert.Empty(t, rejected, "the bot switch alone makes an absent javaMaxProtocol a rejection")
 }

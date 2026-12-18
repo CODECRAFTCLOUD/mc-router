@@ -64,7 +64,9 @@ type rawLobby struct {
 // decodeLobby reads the "lobby" object (contract C2). Unlike the profiles, an
 // absent object is every lobby off, so the switches follow the API (a rollback
 // turns them off). A switch whose number is absent, null or out of bounds is
-// off; the router has no default for either number. An unreadable object, more
+// off; the router has no default for either number. The bot lobby needs
+// javaMaxProtocol too: with the bot switch on and it absent, the field counts
+// as rejected. An unreadable object, more
 // than 200 canary ids, or a non-empty canary list with no usable id is every
 // lobby off.
 func decodeLobby(b json.RawMessage) (l LobbySettings, rejected []string) {
@@ -92,7 +94,10 @@ func decodeLobby(b json.RawMessage) (l LobbySettings, rejected []string) {
 	l.GeyserNewestProtocol = num(r.GeyserNewestProtocol, 1, 100000, "") // out of bounds = unknown
 	l.JavaWaiting = r.JavaWaiting != nil && *r.JavaWaiting && l.JavaMaxProtocol != 0
 	l.BedrockWaiting = r.BedrockWaiting != nil && *r.BedrockWaiting
-	l.Bot = r.Bot != nil && *r.Bot && l.BotRatePerMinute != 0
+	l.Bot = r.Bot != nil && *r.Bot && l.BotRatePerMinute != 0 && l.JavaMaxProtocol != 0
+	if r.Bot != nil && *r.Bot && l.JavaMaxProtocol == 0 && !slices.Contains(rejected, "lobby.javaMaxProtocol") {
+		rejected = append(rejected, "lobby.javaMaxProtocol") // the bot lobby checks the Java version too
+	}
 
 	var ids []string
 	for _, v := range r.CanaryServerIDs {
