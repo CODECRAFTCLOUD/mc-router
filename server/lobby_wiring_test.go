@@ -311,6 +311,7 @@ func TestBotLobbyOffGivesTodaysChallenge(t *testing.T) {
 		joins    int // the last one is checked
 	}{
 		"switch off":      {settings: `{"lobby":{"javaWaiting":true,"javaMaxProtocol":774,"botRatePerMinute":6}}`, reason: "switch", joins: 1},
+		"outside canary":  {settings: `{"lobby":{"bot":true,"javaMaxProtocol":774,"botRatePerMinute":6,"canaryServerIds":["other"]}}`, reason: "canary", joins: 1},
 		"unhealthy":       {setup: func(l *lobbyLab) { l.botH.flipUnhealthy() }, reason: "health", joins: 1},
 		"rate limit":      {settings: `{"lobby":{"bot":true,"javaMaxProtocol":774,"botRatePerMinute":1}}`, reason: "rate_limit", joins: 2},
 		"lbm write fails": {setup: func(l *lobbyLab) { failSetOf(l.mr, "lbm:") }, reason: "store_error", joins: 1},
@@ -327,7 +328,11 @@ func TestBotLobbyOffGivesTodaysChallenge(t *testing.T) {
 			}
 			assertAttackKick(t, l.joinOn(t, botHost, intentJoin, "steve"))
 			assert.Equal(t, 1.0, l.challenges("kicked"))
-			assert.Equal(t, 1.0, l.fallbacks("bot", tc.reason))
+			want := 1.0
+			if tc.reason == "switch" || tc.reason == "canary" {
+				want = 0 // not a fallback for the bot lobby (M-2 ruling)
+			}
+			assert.Equal(t, want, l.fallbacks("bot", tc.reason))
 		})
 	}
 }
@@ -523,7 +528,7 @@ func TestChallengedJoinOnAnnotatedRouteDialsNothing(t *testing.T) {
 	l.guard.ForceAttackForTest(botID)
 	assertAttackKick(t, l.joinOn(t, botHost, intentJoin, "steve"))
 	assert.Equal(t, int32(0), l.dialed.Load())
-	assert.Equal(t, 1.0, l.fallbacks("bot", "switch"))
+	assert.Equal(t, 0.0, l.fallbacks("bot", "switch"), "a bot lobby that is off is not a fallback (M-2 ruling)")
 }
 
 // Ruling R-4: the join switch handles every Route value.

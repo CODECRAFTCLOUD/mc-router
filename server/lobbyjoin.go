@@ -258,7 +258,9 @@ func (c *Connector) fallback(kind botguard.LobbyKind, reason string) {
 // reaches the client before that answer.
 func (c *Connector) routeBotLobby(j *join) (handedOver, handled bool) {
 	if _, reason := c.lobbyConditions(c.ctx, botguard.LobbyBot, j.serverID, j.src, j.srcOK, j.name, j.protocol); reason != "" {
-		c.fallback(botguard.LobbyBot, reason)
+		if reason != "switch" && reason != "canary" { // a bot lobby that is off is no fallback (M-2 ruling)
+			c.fallback(botguard.LobbyBot, reason)
+		}
 		return false, false
 	}
 	conn, err := c.dialLobby("bot", j)
