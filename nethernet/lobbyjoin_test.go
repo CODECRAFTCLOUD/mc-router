@@ -89,6 +89,15 @@ func (f *lobbyFixture) booting() {
 	f.waker.result = func(int) (WakeResult, error) { return WakeResult{Booting: true}, nil }
 }
 
+// assertZeroInitialised fails when a fallback the join counted is not one
+// NewMetrics creates at 0 at startup (lobby/metrics.go fallbackReasons). Call
+// it before fallbacks(), which creates the series it reads.
+func (f *lobbyFixture) assertZeroInitialised(t *testing.T, reason string) {
+	t.Helper()
+	want := testutil.CollectAndCount(lobby.NewMetrics(prometheus.NewRegistry(), "nethernet-router", "nethernet").Fallbacks)
+	assert.Equal(t, want, testutil.CollectAndCount(f.lm.Fallbacks), "reason %q missing from fallbackReasons in lobby/metrics.go", reason)
+}
+
 func (f *lobbyFixture) fallbacks(reason string) float64 {
 	return testutil.ToFloat64(f.lm.Fallbacks.WithLabelValues("waiting", reason))
 }
@@ -229,6 +238,7 @@ func TestBedrockLobbyFallbacks(t *testing.T) {
 			require.NotNil(t, resp)
 			assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "today's 503 after the hold")
 			assert.Equal(t, int32(0), f.geyser.posts.Load())
+			f.assertZeroInitialised(t, c.reason)
 			assert.Equal(t, 1.0, f.fallbacks(c.reason))
 			assert.Equal(t, 0.0, f.routed())
 			f.mr.SetError("")
@@ -246,6 +256,7 @@ func TestBedrockLobbyFallbacks(t *testing.T) {
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 		assert.Equal(t, int32(1), f.backend.posts.Load(), "the server's own host, as today")
 		assert.Equal(t, int32(0), f.geyser.posts.Load())
+		f.assertZeroInitialised(t, "identity")
 		assert.Equal(t, 1.0, f.fallbacks("identity"))
 	})
 }
