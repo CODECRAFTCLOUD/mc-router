@@ -19,6 +19,22 @@ type Metrics struct {
 	Switch                                *prometheus.GaugeVec // lobby: 1 or 0, from settings
 }
 
+// fallbackReasons are the lobby_fallbacks_total label sets each router can
+// count, by metric prefix then lobby: NewMetrics creates them at 0, so a first
+// hit is an increase from 0 for the alerts (uniz-lobby-alerts.yml). Keep them
+// in step with server/lobbyjoin.go (Java) and nethernet/lobbyjoin.go (Bedrock).
+// The Java bot lobby never counts switch or canary (M-2 ruling) and has no
+// failure memory or loop count.
+var fallbackReasons = map[string]map[string][]string{
+	"mc_router": {
+		"waiting": {"switch", "canary", "version", "health", "source", "name", "store_error", "failure_memory", "loop_guard", "dial"},
+		"bot":     {"version", "health", "source", "name", "store_error", "rate_limit", "dial"},
+	},
+	"nethernet": {
+		"waiting": {"switch", "canary", "health", "identity", "dial", "store_error", "failure_memory", "loop_guard"},
+	},
+}
+
 func NewMetrics(reg prometheus.Registerer, router, prefix string) *Metrics {
 	lobby := []string{"lobby"}
 	m := &Metrics{
@@ -37,5 +53,10 @@ func NewMetrics(reg prometheus.Registerer, router, prefix string) *Metrics {
 			Help: "Lobby failure-memory entries written."}, lobby),
 	}
 	reg.MustRegister(m.Healthy, m.Routes, m.Fallbacks, m.Checks, m.Switch, m.FailWrites)
+	for lb, reasons := range fallbackReasons[prefix] {
+		for _, r := range reasons {
+			m.Fallbacks.WithLabelValues(lb, r)
+		}
+	}
 	return m
 }

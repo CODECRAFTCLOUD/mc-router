@@ -21,6 +21,7 @@ import (
 	"github.com/itzg/mc-router/lobby"
 	"github.com/itzg/mc-router/mcproto"
 	"github.com/pires/go-proxyproto"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -507,7 +508,18 @@ func TestModdedServerWithoutAnnotationIsToday(t *testing.T) {
 	keys := lobbyKeys(l.mr)
 	assert.Contains(t, l.joinOn(t, botHost, intentJoin, "steve"), wakeKickText)
 	assert.Empty(t, keys(), "no lobby key read or written")
-	assert.Equal(t, 0, testutil.CollectAndCount(l.lm.Fallbacks))
+	// Every fallback series exists from startup at 0 (alerts): none may move.
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(l.lm.Fallbacks))
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	total := 0.0
+	for _, mf := range mfs {
+		for _, m := range mf.GetMetric() {
+			total += m.GetCounter().GetValue()
+		}
+	}
+	assert.Zero(t, total, "no fallback counted")
 }
 
 // Ruling R-4: a challenged join on an unannotated route (a CurseForge modpack)
