@@ -1706,7 +1706,7 @@ func TestRelayCopyAdoptsAnotherReplicasReached(t *testing.T) {
 	rs := x.a.activeSession(testPair)
 	require.NotNil(t, rs, "A still holds its copy")
 	assert.True(t, rs.reached.Load(), "A's publish adopts the shared flag")
-	x.smr.FastForward(70 * time.Second) // B's flag and refreshes are long gone
+	x.smr.FastForward(73 * time.Second) // B's flag and refreshes are long gone
 	time.Sleep(400 * time.Millisecond)  // past A's IdleTimeout/2 since its publish
 	send(t, x.c, x.aAddr, dtlsData)     // A carries the rest of the stay
 	x.bds.expect(t, dtlsData)
